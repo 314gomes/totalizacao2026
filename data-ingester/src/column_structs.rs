@@ -139,18 +139,18 @@ impl rdv_module::IdentificacaoUrna {
 }
 
 impl rdv_module::CodigoCargoConsulta {
-	pub fn context_type_id(&self) -> &str {
-		match self {
-			Self::cargoConstitucional(_) => "cargoConstitucional",
-			Self::numeroCargoConsultaLivre(_) => "numeroCargoConsultaLivre",
-		}
-	}
-	pub fn into_u8(&self) -> u8 {
-		match &self {
-			Self::cargoConstitucional(a) => *a as u8,
-			Self::numeroCargoConsultaLivre(a) => a.0,
-		}
-	}
+    pub fn context_type_id(&self) -> &str {
+        match self {
+            Self::cargoConstitucional(_) => "cargoConstitucional",
+            Self::numeroCargoConsultaLivre(_) => "numeroCargoConsultaLivre",
+        }
+    }
+    pub fn into_u8(&self) -> u8 {
+        match &self {
+            Self::cargoConstitucional(a) => *a as u8,
+            Self::numeroCargoConsultaLivre(a) => a.0,
+        }
+    }
 }
 
 impl From<rdv_module::TipoVoto> for &'static str {
@@ -173,208 +173,39 @@ impl From<rdv_module::TipoVoto> for &'static str {
             rdv_module::TipoVoto::nuloAposSuspensao => "nuloAposSuspensao",
             rdv_module::TipoVoto::nuloPorRepeticao => "nuloPorRepeticao",
             rdv_module::TipoVoto::nuloCargoSemCandidato => "nuloCargoSemCandidato",
-            rdv_module::TipoVoto::nuloAposSuspensaoCargoSemCandidato => "nuloAposSuspensaoCargoSemCandidato",
+            rdv_module::TipoVoto::nuloAposSuspensaoCargoSemCandidato => {
+                "nuloAposSuspensaoCargoSemCandidato"
+            }
         }
     }
 }
 
-impl VotosCargo {
-	pub fn execute_on(
-		&self,
-		parent_eleicao: u32,
-		parent_rdv_pleito: u32,
-		parent_rdv_fase: &String,
-		parent_rdv_mun: u32,
-		parent_rdv_zon: u16,
-		parent_rdv_loc: u16,
-		parent_rdv_sec: u16,
-		votos_cargos_adr: &mut duckdb::Appender<'_>,
-		votos_adr: &mut duckdb::Appender<'_>,
-	) -> duckdb::Result<usize> {
-		
-
-		// eleicoes_idEleicao IDEleicao NOT NULL,
-		// eleicoes_entidadeResultadoRDV_rdv_pleito IDPleito NOT NULL,
-		// eleicoes_entidadeResultadoRDV_rdv_fase Fase NOT NULL,
-		// eleicoes_entidadeResultadoRDV_rdv_identificacao_municipioZona_municipio CodigoMunicipio NOT NULL,
-		// eleicoes_entidadeResultadoRDV_rdv_identificacao_municipioZona_zona NumeroZona NOT NULL,
-		// eleicoes_entidadeResultadoRDV_rdv_identificacao_local NumeroLocal NOT NULL,
-		// eleicoes_entidadeResultadoRDV_rdv_identificacao_secao NumeroSecao NOT NULL,
-		// idCargo_typeEnum CodigoCargoConsulta_typeEnum NOT NULL,
-		// idCargo_value CodigoCargoConsulta_value NOT NULL,
-		// quantidadeEscolhas QuantidadeEscolhas NOT NULL,
-
-		votos_cargos_adr.append_row(
-			params![
-				parent_eleicao,
-				parent_rdv_pleito,
-				parent_rdv_fase,
-				parent_rdv_mun,
-				parent_rdv_zon,
-				parent_rdv_loc,
-				parent_rdv_sec,
-				self.id_cargo.context_type_id(),
-                self.id_cargo.into_u8(),
-                self.quantidade_escolhas.0
-			]
-		)?;
-
-        // votosCargos_idCargo_value CodigoCargoConsulta_value NOT NULL,
-        // votosCargos_idCargo_typeEnum CodigoCargoConsulta_typeEnum NOT NULL,
-        // votosCargos_eleicoes_entidadeResultadoRDV_rdv_identificacao_secao NumeroSecao NOT NULL,
-        // votosCargos_eleicoes_entidadeResultadoRDV_rdv_identificacao_local NumeroLocal NOT NULL,
-        // votosCargos_eleicoes_entidadeResultadoRDV_rdv_identificacao_municipioZona_zona NumeroZona NOT NULL,
-        // votosCargos_eleicoes_entidadeResultadoRDV_rdv_identificacao_municipioZona_municipio CodigoMunicipio NOT NULL,
-        // votosCargos_eleicoes_entidadeResultadoRDV_rdv_fase Fase NOT NULL,
-        // votosCargos_eleicoes_entidadeResultadoRDV_rdv_pleito IDPleito NOT NULL,
-        // votosCargos_eleicoes_idEleicao IDEleicao NOT NULL,
-        // tipoVoto TipoVoto NOT NULL,
-        // digitacao VotoDigitado,
-
-        // flush the appender to ensure foreign keys will be available downstream
-        votos_cargos_adr.flush()?;
-
-        for voto in &self.votos {
-            let digitacao_opt: Option<&str> = voto
-            .digitacao
-            .as_ref()
-            .map(|d| std::str::from_utf8(d.0.as_slice()))
-            .transpose()
-            .map_err(|e| {
-                duckdb::Error::FromSqlConversionFailure(
-                    0,
-                    duckdb::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-
-            
-            votos_adr.append_row(params![
-                self.id_cargo.into_u8(),
-                self.id_cargo.context_type_id(),
-                parent_rdv_sec,
-                parent_rdv_loc,
-                parent_rdv_zon,
-                parent_rdv_mun,
-                parent_rdv_fase,
-                parent_rdv_pleito,
-                parent_eleicao,
-                <rdv_module::TipoVoto as Into<&'static str>>::into(voto.tipo_voto),
-                digitacao_opt
-            ])?;
-            
-        }
-		return Ok(0);
-	}
-	
-}
-
-impl rdv_module::Eleicoes {
-    pub fn execute_on(
-        &self,
-
-        parent_rdv_pleito: u32,
-        parent_rdv_fase: String,
-        parent_rdv_mun: u32,
-        parent_rdv_zon: u16,
-        parent_rdv_loc: u16,
-        parent_rdv_sec: u16,
-
-        eleicoes_adr: &mut duckdb::Appender<'_>,
-        votos_cargos_adr: &mut duckdb::Appender<'_>,
-        votos_votos_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<usize> {
-        match &self {
-            rdv_module::Eleicoes::eleicoesSA(e) => {
-                // Handle eleicoesSA
-                for eleicao in e {
-                    eleicoes_adr.append_row(duckdb::params![
-                        parent_rdv_sec,
-                        parent_rdv_loc,
-                        parent_rdv_zon,
-                        parent_rdv_mun,
-                        parent_rdv_fase,
-                        parent_rdv_pleito,
-                        eleicao.id_eleicao.0,
-                        format!("{:?}", eleicao.tipo_cedula_sa),
-                        format!("{:?}", eleicao.origem_votos_sa),
-                    ])?;
-
-                    // flush the appender to ensure foreign keys will be available downstream
-                    eleicoes_adr.flush()?;
-
-					for votocargo in &eleicao.votos_cargos {
-						votocargo.execute_on(
-							eleicao.id_eleicao.0,
-							parent_rdv_pleito,
-							&parent_rdv_fase,
-							parent_rdv_mun,
-							parent_rdv_zon,
-							parent_rdv_loc,
-							parent_rdv_sec,
-							votos_cargos_adr,
-							votos_votos_adr
-						)?;
-					}
-                }
-            }
-            rdv_module::Eleicoes::eleicoesVota(e) => {
-                // Handle eleicoesVota
-                for eleicao in e {
-                    eleicoes_adr.append_row(duckdb::params![
-                        parent_rdv_sec,
-                        parent_rdv_loc,
-                        parent_rdv_zon,
-                        parent_rdv_mun,
-                        parent_rdv_fase,
-                        parent_rdv_pleito,
-                        eleicao.id_eleicao.0,
-                        // these fields are null
-                        Option::<String>::None,
-                        Option::<String>::None,
-                    ])?;
-
-                    // flush the appender to ensure foreign keys will be available downstream
-                    eleicoes_adr.flush()?;
-
-					for votocargo in &eleicao.votos_cargos {
-						votocargo.execute_on(
-							eleicao.id_eleicao.0,
-							parent_rdv_pleito,
-							&parent_rdv_fase,
-							parent_rdv_mun,
-							parent_rdv_zon,
-							parent_rdv_loc,
-							parent_rdv_sec,
-							votos_cargos_adr,
-							votos_votos_adr
-						)?;
-					}
-
-                }
-            }
-        }
-
-		return Ok(0);
-    }
+struct RdvParentKey {
+    pleito: u32,
+    fase: String,
+    municipio: u32,
+    zona: u16,
+    local: u16,
+    secao: u16,
 }
 
 impl rdv_module::EntidadeResultadoRDV {
-    pub fn execute_on(
-        &self,
-        rdv_stmt: &mut duckdb::Statement<'_>,
-        historico_adr: &mut duckdb::Appender<'_>,
-        eleicoes_adr: &mut duckdb::Appender<'_>,
-        votos_cargos_adr: &mut duckdb::Appender<'_>,
-        votos_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<usize> {
-        let my_rdv_pleito: u32 = self.rdv.pleito.0;
-        let my_rdv_fase: String = format!("{:?}", self.rdv.fase);
-        let my_rdv_mun: u32 = self.rdv.identificacao.municipio_zona.municipio.0;
-        let my_rdv_zon: u16 = self.rdv.identificacao.municipio_zona.zona.0;
-        let my_rdv_loc: u16 = self.rdv.identificacao.local.0;
-        let my_rdv_sec: u16 = self.rdv.identificacao.secao.0;
+    fn parent_key(&self) -> RdvParentKey {
+        RdvParentKey {
+            pleito: self.rdv.pleito.0,
+            fase: format!("{:?}", self.rdv.fase),
+            municipio: self.rdv.identificacao.municipio_zona.municipio.0,
+            zona: self.rdv.identificacao.municipio_zona.zona.0,
+            local: self.rdv.identificacao.local.0,
+            secao: self.rdv.identificacao.secao.0,
+        }
+    }
 
+    fn insert_main_on(
+        &self,
+        key: &RdvParentKey,
+        rdv_stmt: &mut duckdb::Statement<'_>,
+    ) -> duckdb::Result<()> {
         let (sec_mun, sec_zona, sec_local, sec_secao, cont_mun, cont_zona) =
             match &self.urna.correspondencia_resultado.identificacao {
                 rdv_module::IdentificacaoUrna::identificacaoSecaoEleitoral(s) => (
@@ -397,12 +228,12 @@ impl rdv_module::EntidadeResultadoRDV {
 
         rdv_stmt.execute(duckdb::params![
             // top level columns
-            my_rdv_pleito,
-            my_rdv_fase,
-            my_rdv_mun,
-            my_rdv_zon,
-            my_rdv_loc,
-            my_rdv_sec,
+            key.pleito,
+            key.fase,
+            key.municipio,
+            key.zona,
+            key.local,
+            key.secao,
             // cabecalho
             self.cabecalho.data_geracao.to_sql()?, // it is a string formatted
             // CHOICE
@@ -482,37 +313,207 @@ impl rdv_module::EntidadeResultadoRDV {
             format!("{:?}", self.urna.motivo_utilizacao_sa),
         ])?;
 
-        // append to historicoCodigosCarga table
+        Ok(())
+    }
+
+    fn append_history_on(
+        &self,
+        key: &RdvParentKey,
+        historico_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
         for historico in &self.rdv.historico_codigos_carga {
-            historico_adr
-                .append_row(params![
-                    my_rdv_sec,
-                    my_rdv_loc,
-                    my_rdv_zon,
-                    my_rdv_mun,
-                    my_rdv_fase,
-                    my_rdv_pleito,
-                    std::str::from_utf8(historico).unwrap(),
-                ])
-                .unwrap();
+            historico_adr.append_row(params![
+                key.secao,
+                key.local,
+                key.zona,
+                key.municipio,
+                key.fase,
+                key.pleito,
+                std::str::from_utf8(historico).unwrap(),
+            ])?;
         }
 
-        // flush the appender to ensure foreign keys will be available downstream
-        historico_adr.flush()?;
-
-        // insert into eleicoes table
-        self.rdv.eleicoes.execute_on(
-            my_rdv_pleito,
-            my_rdv_fase,
-            my_rdv_mun,
-            my_rdv_zon,
-            my_rdv_loc,
-            my_rdv_sec,
-            eleicoes_adr,
-            votos_cargos_adr,
-            votos_adr,
-        )?;
-        
-        return Ok(0);
+        Ok(())
     }
+
+    fn append_elections_on(
+        &self,
+        key: &RdvParentKey,
+        eleicoes_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
+        self.rdv.eleicoes.append_elections_on(key, eleicoes_adr)
+    }
+
+    fn append_vote_cargos_on(
+        &self,
+        key: &RdvParentKey,
+        votos_cargos_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
+        self.rdv
+            .eleicoes
+            .append_vote_cargos_on(key, votos_cargos_adr)
+    }
+
+    fn append_votes_on(
+        &self,
+        key: &RdvParentKey,
+        votos_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
+        self.rdv.eleicoes.append_votes_on(key, votos_adr)
+    }
+}
+
+impl rdv_module::Eleicoes {
+    fn for_each_election(
+        &self,
+        mut f: impl FnMut(
+            u32,
+            Option<&rdv_module::TipoCedulaSA>,
+            Option<&rdv_module::OrigemVotosSA>,
+            &[VotosCargo],
+        ) -> duckdb::Result<()>,
+    ) -> duckdb::Result<()> {
+        match self {
+            Self::eleicoesSA(elections) => {
+                for election in elections {
+                    f(
+                        election.id_eleicao.0,
+                        Some(&election.tipo_cedula_sa),
+                        Some(&election.origem_votos_sa),
+                        &election.votos_cargos,
+                    )?;
+                }
+            }
+            Self::eleicoesVota(elections) => {
+                for election in elections {
+                    f(election.id_eleicao.0, None, None, &election.votos_cargos)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append_elections_on(
+        &self,
+        key: &RdvParentKey,
+        eleicoes_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
+        self.for_each_election(|id, tipo_cedula, origem_votos, _| {
+            let tipo_cedula = tipo_cedula.map(|value| format!("{value:?}"));
+            let origem_votos = origem_votos.map(|value| format!("{value:?}"));
+            eleicoes_adr.append_row(params![
+                key.secao,
+                key.local,
+                key.zona,
+                key.municipio,
+                key.fase,
+                key.pleito,
+                id,
+                tipo_cedula,
+                origem_votos,
+            ])?;
+            Ok(())
+        })
+    }
+
+    fn append_vote_cargos_on(
+        &self,
+        key: &RdvParentKey,
+        votos_cargos_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
+        self.for_each_election(|id, _, _, cargos| {
+            for cargo in cargos {
+                votos_cargos_adr.append_row(params![
+                    id,
+                    key.pleito,
+                    key.fase,
+                    key.municipio,
+                    key.zona,
+                    key.local,
+                    key.secao,
+                    cargo.id_cargo.context_type_id(),
+                    cargo.id_cargo.into_u8(),
+                    cargo.quantidade_escolhas.0
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    fn append_votes_on(
+        &self,
+        key: &RdvParentKey,
+        votos_adr: &mut duckdb::Appender<'_>,
+    ) -> duckdb::Result<()> {
+        self.for_each_election(|id, _, _, cargos| {
+            for cargo in cargos {
+                for voto in &cargo.votos {
+                    let digitacao_opt = voto
+                        .digitacao
+                        .as_ref()
+                        .map(|d| std::str::from_utf8(d.0.as_slice()))
+                        .transpose()
+                        .map_err(|e| {
+                            duckdb::Error::FromSqlConversionFailure(
+                                0,
+                                duckdb::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+
+                    votos_adr.append_row(params![
+                        cargo.id_cargo.into_u8(),
+                        cargo.id_cargo.context_type_id(),
+                        key.secao,
+                        key.local,
+                        key.zona,
+                        key.municipio,
+                        key.fase,
+                        key.pleito,
+                        id,
+                        <rdv_module::TipoVoto as Into<&'static str>>::into(voto.tipo_voto),
+                        digitacao_opt
+                    ])?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub fn insert_batch(
+    batch: &[rdv_module::EntidadeResultadoRDV],
+    rdv_stmt: &mut duckdb::Statement<'_>,
+    historico_adr: &mut duckdb::Appender<'_>,
+    eleicoes_adr: &mut duckdb::Appender<'_>,
+    votos_cargos_adr: &mut duckdb::Appender<'_>,
+    votos_adr: &mut duckdb::Appender<'_>,
+) -> duckdb::Result<()> {
+    let parent_keys = batch
+        .iter()
+        .map(rdv_module::EntidadeResultadoRDV::parent_key)
+        .collect::<Vec<_>>();
+
+    for (rdv, key) in batch.iter().zip(&parent_keys) {
+        rdv.insert_main_on(key, rdv_stmt)?;
+    }
+
+    for (rdv, key) in batch.iter().zip(&parent_keys) {
+        rdv.append_history_on(&key, historico_adr)?;
+        rdv.append_elections_on(&key, eleicoes_adr)?;
+    }
+    historico_adr.flush()?;
+    eleicoes_adr.flush()?;
+
+    for (rdv, key) in batch.iter().zip(&parent_keys) {
+        rdv.append_vote_cargos_on(key, votos_cargos_adr)?;
+    }
+    votos_cargos_adr.flush()?;
+
+    for (rdv, key) in batch.iter().zip(&parent_keys) {
+        rdv.append_votes_on(key, votos_adr)?;
+    }
+    votos_adr.flush()?;
+
+    Ok(())
 }
