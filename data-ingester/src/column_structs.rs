@@ -1,12 +1,7 @@
-use crate::rdv::{
-    self,
-    modulo_registro_digital_voto::{self as rdv_module, Eleicoes::eleicoesSA, VotosCargo},
-};
+use crate::rdv::modulo_registro_digital_voto::{self as rdv_module, VotosCargo};
 
-use chrono::{self, NaiveDateTime};
 use duckdb::{self as duckdb, ToSql, params};
-use rasn::{self, AsnType, types::constraints::Value};
-use std::{any::Any, fmt::format, str};
+use std::str;
 
 pub const ENTIDADE_RESULTADO_RDV_TEMPLATE: &str = "
 INSERT INTO entidadeResultadoRDV (
@@ -90,31 +85,6 @@ VALUES (
 			END
 		)
 	),
-);
-";
-
-pub const ELEICOES_TEMPLATE: &str = "
-INSERT INTO eleicoes (
-    entidadeResultadoRDV_rdv_identificacao_secao,
-    entidadeResultadoRDV_rdv_identificacao_local,
-    entidadeResultadoRDV_rdv_identificacao_municipioZona_zona,
-    entidadeResultadoRDV_rdv_identificacao_municipioZona_municipio,
-    entidadeResultadoRDV_rdv_fase,
-    entidadeResultadoRDV_rdv_pleito,
-    idEleicao,
-    tipoCedulaSA,
-    origemVotosSA
-)
-VALUES (
-    ?::NumeroSecao,
-    ?::NumeroLocal,
-    ?::NumeroZona,
-    ?::CodigoMunicipio,
-    ?::Fase,
-    ?::IDPleito,
-    ?::IDEleicao,
-    ?::TipoCedulaSA,
-    ?::OrigemVotosSA
 );
 ";
 

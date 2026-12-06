@@ -1,5 +1,4 @@
-use std::{any::Any, io::{Cursor, Read, Seek}};
-use encoding_rs::WINDOWS_1252;
+use std::io::Read;
 use rasn::ber;
 use sysinfo;
 
@@ -7,7 +6,6 @@ mod rdv;
 use crate::rdv::modulo_registro_digital_voto as rdv_module;
 
 mod column_structs;
-// use crate::column_structs;
 
 use duckdb::{self};
 
@@ -150,7 +148,7 @@ fn main() {
         .max_memory("200MB").expect("Invalid memory size")
         .threads(4).expect("Invalid thread number");
 
-    let mut conn = duckdb::Connection::open_with_flags(db_path, config).expect("Failed to open DuckDB connection");
+    let conn = duckdb::Connection::open_with_flags(db_path, config).expect("Failed to open DuckDB connection");
 
     let schema_def_files = ["../duckdb/rdv.sql", "../duckdb/logurna.sql"];
 
@@ -162,36 +160,6 @@ fn main() {
     let zip_archives =[
         "../bu_imgbu_logjez_rdv_vscmr_2026_1t_AC.zip"
     ];
-
-    // let's determine how we are going to deal with UNION types of conflicting types.
-
-    // conn.execute("CREATE TABLE mytable (mycolumn IDEleitoral)", params![]).expect("Failed to execute SQL statement");
-    // definition of this type is:
-    // CREATE TYPE IDProcessoEleitoral AS UINTEGER;
-
-    // CREATE TYPE IDPleito AS UINTEGER;
-
-    // CREATE TYPE IDEleicao AS UINTEGER;
-
-    // CREATE TYPE IDEleitoral AS UNION (
-    //     idProcessoEleitoral IDProcessoEleitoral,
-    //     idPleito IDPleito,
-    //     idEleicao IDEleicao
-    // );
-    
-    // let's try to insert a row with an IDEleitoral value
-    // let mut mydata: rdv_module::IDEleitoral;
-    
-    // mydata = rdv_module::IDEleitoral::idProcessoEleitoral(
-    //     rdv_module::IDProcessoEleitoral(1111)
-    // );
-
-    // let mut statement = conn.prepare("INSERT INTO mytable VALUES (union_value(IDProcessoEleitoral := ?))").expect("failed to prepare sql statement");
-
-    // statement.execute((mydata,)).expect("error executing statement");
-
-    // conn.close().expect("Failed to close DuckDB connection");
-
 
     // create communcation channel for the workers to send data to the database
     let (db_work_tx, db_work_rx) = crossbeam::channel::bounded::<rdv_module::EntidadeResultadoRDV>(100);
