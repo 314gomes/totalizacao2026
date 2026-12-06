@@ -243,8 +243,11 @@ fn main() {
         .threads(4)
         .expect("Invalid thread number");
 
+
     let conn = duckdb::Connection::open_with_flags(db_path, config)
         .expect("Failed to open DuckDB connection");
+
+    conn.execute("SET preserve_insertion_order = false;", []).unwrap();
 
     let schema_def_files = ["../duckdb/rdv.sql", "../duckdb/logurna.sql"];
 
@@ -310,18 +313,19 @@ fn main() {
             .expect("Failed to insert final RDV batch");
         }
     });
-
-    // Wait for the zip crawler to finish
+    
     db_inserter_handle
         .join()
         .expect("Database inserter thread panicked");
-    zip_crawler_handle
-        .join()
-        .expect("Zip crawler thread panicked");
-
+    
     println!(
         "Finished processing {} zip archives and inserting data into DuckDB database. Operation lasted {} seconds.",
         zip_archives.len(),
-        start.elapsed().as_secs()
+        start.elapsed().as_secs_f64()
+        
     );
+
+    zip_crawler_handle
+        .join()
+        .expect("Zip crawler thread panicked");
 }
