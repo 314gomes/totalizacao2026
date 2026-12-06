@@ -8,9 +8,32 @@ mod column_structs;
 
 use duckdb::{self};
 
+use clap::Parser;
 use crossbeam;
+use std::path::PathBuf;
 
 const RDV_BUFFER_SIZE: usize = 2048;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    #[arg(long, default_value = "../duckdb/database.db")]
+    db_path: PathBuf,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        default_values = ["../duckdb/rdv.sql", "../duckdb/logurna.sql"]
+    )]
+    schema_def_files: Vec<PathBuf>,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        default_value = "../bu_imgbu_logjez_rdv_vscmr_2026_1t_AC.zip"
+    )]
+    zip_archives: Vec<String>,
+}
 
 fn insert_batch(
     conn: &duckdb::Connection,
@@ -39,7 +62,7 @@ fn insert_batch(
 }
 
 fn iterate_zip_archives(
-    zip_archives: &[&str],
+    zip_archives: &[PathBuf],
     db_work_tx: crossbeam::channel::Sender<rdv_module::EntidadeResultadoRDV>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // use buffer with fixed number of elements
@@ -96,7 +119,7 @@ fn iterate_zip_archives(
         }
     });
 
-    for zip_archive in zip_archives.iter() {
+    for zip_archive in zip_archives {
         let file: std::fs::File = std::fs::File::open(zip_archive)?;
 
         let reader = std::io::BufReader::new(file);
@@ -224,17 +247,39 @@ fn queue_fullness(len: usize, capacity: usize) -> usize {
     }
 }
 
+fn expand_zip_patterns(patterns: &[String]) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut zip_archives = Vec::new();
+
+    for pattern in patterns {
+        let mut matched = false;
+        for path in glob::glob(pattern)? {
+            zip_archives.push(path?);
+            matched = true;
+        }
+
+        if !matched {
+            return Err(format!("Zip archive pattern matched no files: {pattern}").into());
+        }
+    }
+
+    Ok(zip_archives)
+}
+
 fn main() {
     let start = std::time::Instant::now();
+    let args = Args::parse();
+    let zip_archives =
+        expand_zip_patterns(&args.zip_archives).expect("Failed to expand zip archive patterns");
+    let zip_archive_count = zip_archives.len();
 
     // create duckdb connection
-    let db_path = "../duckdb/database.db";
+    let db_path = args.db_path;
 
     // quit if database file already exists
-    if std::path::Path::new(db_path).exists() {
-        // panic!("Database file already exists!: {}", db_path);
+    if db_path.exists() {
+        panic!("Database file already exists!: {}", db_path.display());
         // remove
-        std::fs::remove_file(db_path).expect("Failed to remove existing database file");
+        // std::fs::remove_file(db_path).expect("Failed to remove existing database file");
     }
 
     let config = duckdb::Config::default()
@@ -243,22 +288,18 @@ fn main() {
         .threads(4)
         .expect("Invalid thread number");
 
-
-    let conn = duckdb::Connection::open_with_flags(db_path, config)
+    let conn = duckdb::Connection::open_with_flags(&db_path, config)
         .expect("Failed to open DuckDB connection");
 
-    conn.execute("SET preserve_insertion_order = false;", []).unwrap();
+    conn.execute("SET preserve_insertion_order = false;", [])
+        .unwrap();
 
-    let schema_def_files = ["../duckdb/rdv.sql", "../duckdb/logurna.sql"];
-
-    for schema_def_file in schema_def_files.iter() {
+    for schema_def_file in &args.schema_def_files {
         let schema_def = std::fs::read_to_string(schema_def_file)
             .expect("Failed to read schema definition file");
         conn.execute_batch(&schema_def)
             .expect("Failed to define schema in DuckDB database");
     }
-
-    let zip_archives = ["../bu_imgbu_logjez_rdv_vscmr_2026_1t_AC.zip"];
 
     // create communcation channel for the workers to send data to the database
     let (db_work_tx, db_work_rx) =
@@ -313,16 +354,15 @@ fn main() {
             .expect("Failed to insert final RDV batch");
         }
     });
-    
+
     db_inserter_handle
         .join()
         .expect("Database inserter thread panicked");
-    
+
     println!(
         "Finished processing {} zip archives and inserting data into DuckDB database. Operation lasted {} seconds.",
-        zip_archives.len(),
+        zip_archive_count,
         start.elapsed().as_secs_f64()
-        
     );
 
     zip_crawler_handle
