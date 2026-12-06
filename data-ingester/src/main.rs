@@ -17,18 +17,20 @@ const RDV_BUFFER_SIZE: usize = 2048;
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    #[arg(long)]
+    #[arg(long, required = true)]
     db_path: PathBuf,
 
     #[arg(
         long,
-        num_args = 1..
+        num_args = 1..,
+        required = true
     )]
     schema_def_files: Vec<PathBuf>,
 
     #[arg(
         long,
         num_args = 1..,
+        required = true
     )]
     zip_archives: Vec<String>,
 }
