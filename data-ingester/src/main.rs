@@ -17,20 +17,18 @@ const RDV_BUFFER_SIZE: usize = 2048;
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    #[arg(long, default_value = "../duckdb/database.db")]
+    #[arg(long)]
     db_path: PathBuf,
 
     #[arg(
         long,
-        num_args = 1..,
-        default_values = ["../duckdb/rdv.sql", "../duckdb/logurna.sql"]
+        num_args = 1..
     )]
     schema_def_files: Vec<PathBuf>,
 
     #[arg(
         long,
         num_args = 1..,
-        default_value = "../bu_imgbu_logjez_rdv_vscmr_2026_1t_AC.zip"
     )]
     zip_archives: Vec<String>,
 }
