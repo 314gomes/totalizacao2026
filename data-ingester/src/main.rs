@@ -1,6 +1,5 @@
 use rasn::ber;
 use std::io::Read;
-use sysinfo;
 
 mod rdv;
 use crate::rdv::modulo_registro_digital_voto as rdv_module;
@@ -50,7 +49,7 @@ fn iterate_zip_archives(
     let n_buffs = 100;
     let initial_buff_size = 25 * 1024;
 
-    let (work_tx, work_rx) = crossbeam::channel::unbounded::<(String, Vec<u8>)>();
+    let (work_tx, work_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
     let (free_tx, free_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
 
     for _ in 0..n_buffs {
@@ -61,7 +60,41 @@ fn iterate_zip_archives(
 
     let mut workers = Vec::new();
 
-    let mut sys = sysinfo::System::new_all().unwrap();
+    let monitor_work_tx = work_tx.clone();
+    let monitor_db_work_tx = db_work_tx.clone();
+    let monitor_free_rx = free_rx.clone();
+    let worker_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let monitor_worker_count = std::sync::Arc::clone(&worker_count);
+    let (monitor_stop_tx, monitor_stop_rx) = crossbeam::channel::bounded::<()>(1);
+    let monitor_handle = std::thread::spawn(move || {
+        loop {
+            match monitor_stop_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(()) | Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
+                    let work_capacity = monitor_work_tx.capacity().unwrap_or(0);
+                    let db_capacity = monitor_db_work_tx.capacity().unwrap_or(0);
+                    let free_capacity = monitor_free_rx.capacity().unwrap_or(0);
+                    let work_len = monitor_work_tx.len();
+                    let db_len = monitor_db_work_tx.len();
+                    let free_len = monitor_free_rx.len();
+
+                    println!(
+                        "Queues: work {}/{} ({}%), database {}/{} ({}%), free buffers {}/{} ({}%); workers started: {}",
+                        work_len,
+                        work_capacity,
+                        queue_fullness(work_len, work_capacity),
+                        db_len,
+                        db_capacity,
+                        queue_fullness(db_len, db_capacity),
+                        free_len,
+                        free_capacity,
+                        queue_fullness(free_len, free_capacity),
+                        monitor_worker_count.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                }
+            }
+        }
+    });
 
     for zip_archive in zip_archives.iter() {
         let file: std::fs::File = std::fs::File::open(zip_archive)?;
@@ -78,10 +111,9 @@ fn iterate_zip_archives(
 
             let mut will_create_new_worker: bool = true;
 
-            if workers.len() >= 8 {
+            if workers.len() >= 4 {
                 will_create_new_worker = false;
                 // println!("Not creating new worker due to max workers reached: {}", workers.len());
-                
             }
 
             // sys.refresh_cpu_usage();
@@ -103,7 +135,6 @@ fn iterate_zip_archives(
             // }
 
             if will_create_new_worker {
-                let worker_id = workers.len() + 1;
                 let rx = work_rx.clone();
                 let ret_tx = free_tx.clone();
 
@@ -145,6 +176,7 @@ fn iterate_zip_archives(
                         // std::thread::sleep(std::time::Duration::from_secs(1));
                     }
                 }));
+                worker_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
 
             let mut file = zip.by_index(i)?;
@@ -170,7 +202,26 @@ fn iterate_zip_archives(
     drop(free_rx);
     drop(free_tx);
 
+    monitor_stop_tx
+        .send(())
+        .map_err(|_| "Queue monitor thread stopped unexpectedly")?;
+    monitor_handle
+        .join()
+        .map_err(|_| "Queue monitor thread panicked")?;
+
+    for worker in workers {
+        worker.join().map_err(|_| "RDV worker thread panicked")?;
+    }
+
     Ok(())
+}
+
+fn queue_fullness(len: usize, capacity: usize) -> usize {
+    if capacity == 0 {
+        0
+    } else {
+        len * 100 / capacity
+    }
 }
 
 fn main() {
@@ -232,8 +283,6 @@ fn main() {
         while let Ok(rdv) = db_work_rx.recv() {
             batch.push(rdv);
             if batch.len() == RDV_BUFFER_SIZE {
-                println!("Inserting batch with queue length: {}", db_work_rx.len());
-
                 insert_batch(
                     &conn,
                     &batch,
@@ -270,5 +319,9 @@ fn main() {
         .join()
         .expect("Zip crawler thread panicked");
 
-    println!("Finished processing {} zip archives and inserting data into DuckDB database. Operation lasted {} seconds.", zip_archives.len(), start.elapsed().as_secs());
+    println!(
+        "Finished processing {} zip archives and inserting data into DuckDB database. Operation lasted {} seconds.",
+        zip_archives.len(),
+        start.elapsed().as_secs()
+    );
 }
