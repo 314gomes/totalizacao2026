@@ -1,0 +1,44 @@
+from pathlib import Path
+import duckdb
+
+if __name__ == "__main__":
+	with duckdb.connect("database.db") as con:
+		# con.sql("SHOW TABLES;").show()
+		con.sql("""
+		SELECT * FROM entidadeResultadoRDV;
+		""").show()
+
+
+		# con.sql("""
+		# SELECT COUNT(urna.correspondenciaResultado.carga.numeroInternoUrna),
+		# COUNT(DISTINCT urna.correspondenciaResultado.carga.numeroInternoUrna)
+		# FROM entidadeResultadoRDV;
+		# """).show()
+
+
+		con.sql("""
+		SELECT * FROM historicoCodigosCarga;
+		""").show()
+
+		con.sql("""
+		SELECT * FROM eleicoes;
+		""").show()
+
+		con.sql("""
+		SELECT * FROM votosCargos;
+		""").show()
+
+		con.sql("""
+		SELECT * FROM votos;
+		""").show()
+
+		# count votes for president (cargoConstitucional = 1)
+		con.sql("""
+		SELECT COUNT(*) FROM votos WHERE votosCargos_idCargo_typeEnum = 'cargoConstitucional' AND votosCargos_idCargo_value = 1;
+		""").show()
+
+		# count how many were cast for each candidate (digitacao)
+		con.sql("""
+		SELECT digitacao, COUNT(*) FROM votos WHERE votosCargos_idCargo_typeEnum = 'cargoConstitucional' AND votosCargos_idCargo_value = 1 GROUP BY digitacao
+		ORDER BY COUNT(*) DESC;
+		""").show()

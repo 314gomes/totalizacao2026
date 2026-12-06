@@ -1,0 +1,238 @@
+use std::{any::Any, io::{Cursor, Read, Seek}};
+use encoding_rs::WINDOWS_1252;
+use rasn::ber;
+use sysinfo;
+
+mod rdv;
+use crate::rdv::modulo_registro_digital_voto as rdv_module;
+
+mod column_structs;
+// use crate::column_structs;
+
+use duckdb::{self};
+
+use crossbeam;
+
+fn iterate_zip_archives(zip_archives: &[&str], db_work_tx: crossbeam::channel::Sender<rdv_module::EntidadeResultadoRDV>) -> Result<(), Box<dyn std::error::Error>> {
+    // use buffer with fixed number of elements
+    // the largest files do not surpass 25kb uncompressed
+    // having a list of 100 buffers, each with 25kb should be enough
+
+    let n_buffs = 100;
+    let initial_buff_size = 25 * 1024;
+
+    let (work_tx, work_rx) = crossbeam::channel::unbounded::<(String, Vec<u8>)>();
+    let (free_tx, free_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
+
+
+    for _ in 0..n_buffs {
+        free_tx.send((String::new(), Vec::with_capacity(initial_buff_size))).unwrap();
+    }
+    
+    let mut workers = Vec::new();
+    
+    let mut sys = sysinfo::System::new_all().unwrap();
+    
+    for zip_archive in zip_archives.iter() {
+        let file: std::fs::File = std::fs::File::open(zip_archive)?;
+        
+        let reader  = std::io::BufReader::new(file);
+        
+        let mut zip = zip::ZipArchive::new(reader)?;
+        
+        for i in 0..zip.len() {
+            // automatically create workers depending on 
+            // - CPU usage
+            // - how full is the database insertion queue
+            // - how full is the free buffer queue
+            
+            let mut will_create_new_worker: bool = true;
+    
+            sys.refresh_cpu_usage();
+            let avg: f32 = sys.global_cpu_usage();
+
+            if avg > 95.0 {
+                will_create_new_worker = false;
+                // println!("Not creating new worker due to high CPU usage: {}%", avg);
+            }
+    
+            if db_work_tx.len() > 50 {
+                will_create_new_worker = false;
+                // println!("Not creating new worker due to high database queue length: {}", db_work_tx.len());
+            }
+    
+            if free_rx.len() < 50 {
+                will_create_new_worker = false;
+                // println!("Not creating new worker due to low free buffer queue length: {}", free_rx.len());
+            }
+            
+            if will_create_new_worker {
+                
+                let worker_id = workers.len() + 1;
+                let rx = work_rx.clone();
+                let ret_tx = free_tx.clone();
+                
+                let db_tx = db_work_tx.clone();
+                
+                println!("Creating new worker with id: {}. Current CPU usage: {}%. Database queue length: {}. Free buffer queue length: {}.", worker_id, avg, db_work_tx.len(), free_rx.len());
+    
+                workers.push(std::thread::spawn(move || {
+                    while let Ok(mut buf) = rx.recv() {
+                        // println!("Worker {worker_id} read: {}", buf.0);
+                        
+                        // wait for free db
+        
+                        // these are going to either transmit to the database or directly use the connection...
+                        if buf.0.ends_with("-rdv.dat") {
+                            // wait for a free buffer
+                            let rdv_buf ;
+                            
+                            rdv_buf = ber::decode(&buf.1).unwrap();
+                            // println!("Worker {worker_id} parsed rdv: {:?}", rdv);
+                            
+                            // send to db
+                            db_tx.send(rdv_buf).unwrap();
+                        }
+                        
+                        // transmit the cleared buffer back to the free channel
+                        buf.0.clear();
+                        buf.1.clear();
+                        
+                        let _ = ret_tx.send(buf);
+        
+                        // wait 1s for testing
+                        // std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }));
+            }
+
+
+            let mut file = zip.by_index(i)?;
+            let name = file.name()?.to_string();
+
+            // if name.ends_with("-rdv.dat") | name.ends_with("-log.jez") {
+            if name.ends_with("-rdv.dat"){ // only rdv for now
+                // println!("Found file: {}", name);
+                // get a free buffer from the free channel
+                let mut buf = free_rx.recv().unwrap();
+                // read the file into the buffer
+                file.read_to_end(&mut buf.1).unwrap();
+                buf.0 = name;
+                // send the buffer to the work channel
+                work_tx.send(buf).unwrap();
+
+            }
+        }
+
+    }
+    
+    drop(work_rx);
+    drop(work_tx);
+    drop(free_rx);
+    drop(free_tx);
+
+
+    Ok(())
+}
+
+fn main() {
+    // create duckdb connection
+    let db_path = "../duckdb/database.db";
+
+    // quit if database file already exists
+    if std::path::Path::new(db_path).exists() {
+        // panic!("Database file already exists!: {}", db_path);
+        // remove
+        std::fs::remove_file(db_path).expect("Failed to remove existing database file");
+    }
+
+    let config = duckdb::Config::default()
+        .max_memory("200MB").expect("Invalid memory size")
+        .threads(4).expect("Invalid thread number");
+
+    let mut conn = duckdb::Connection::open_with_flags(db_path, config).expect("Failed to open DuckDB connection");
+
+    let schema_def_files = ["../duckdb/rdv.sql", "../duckdb/logurna.sql"];
+
+    for schema_def_file in schema_def_files.iter() {
+        let schema_def = std::fs::read_to_string(schema_def_file).expect("Failed to read schema definition file");
+        conn.execute_batch(&schema_def).expect("Failed to define schema in DuckDB database");
+    }
+
+    let zip_archives =[
+        "../bu_imgbu_logjez_rdv_vscmr_2026_1t_AC.zip"
+    ];
+
+    // let's determine how we are going to deal with UNION types of conflicting types.
+
+    // conn.execute("CREATE TABLE mytable (mycolumn IDEleitoral)", params![]).expect("Failed to execute SQL statement");
+    // definition of this type is:
+    // CREATE TYPE IDProcessoEleitoral AS UINTEGER;
+
+    // CREATE TYPE IDPleito AS UINTEGER;
+
+    // CREATE TYPE IDEleicao AS UINTEGER;
+
+    // CREATE TYPE IDEleitoral AS UNION (
+    //     idProcessoEleitoral IDProcessoEleitoral,
+    //     idPleito IDPleito,
+    //     idEleicao IDEleicao
+    // );
+    
+    // let's try to insert a row with an IDEleitoral value
+    // let mut mydata: rdv_module::IDEleitoral;
+    
+    // mydata = rdv_module::IDEleitoral::idProcessoEleitoral(
+    //     rdv_module::IDProcessoEleitoral(1111)
+    // );
+
+    // let mut statement = conn.prepare("INSERT INTO mytable VALUES (union_value(IDProcessoEleitoral := ?))").expect("failed to prepare sql statement");
+
+    // statement.execute((mydata,)).expect("error executing statement");
+
+    // conn.close().expect("Failed to close DuckDB connection");
+
+
+    // create communcation channel for the workers to send data to the database
+    let (db_work_tx, db_work_rx) = crossbeam::channel::bounded::<rdv_module::EntidadeResultadoRDV>(100);
+
+    // fill the free channel with empty buffers
+
+    // create new thread to iterate over zip archives
+    let zip_crawler_handle = std::thread::spawn(move || {
+        iterate_zip_archives(&zip_archives, db_work_tx).expect("Failed to iterate over zip archives");
+    });
+    
+    // create new thread to receive data from workers and insert into database
+    let db_inserter_handle = std::thread::spawn(move || {
+
+        let mut entidade_resultado_rdv_stmt = conn.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE).unwrap();
+        let mut historico_codigos_carga_adr = conn.appender("historicoCodigosCarga").unwrap();
+        let mut eleicoes_adr = conn.appender("eleicoes").unwrap();
+        let mut votos_cargos_adr = conn.appender("votosCargos").unwrap();
+        let mut votos_adr = conn.appender("votos").unwrap();
+
+        while let Ok(rdv) = db_work_rx.recv() {
+            // println!("Inserting rdv into database: {:?}", rdv.rdv.identificacao);
+            // insert into database
+            rdv.execute_on(
+                &mut entidade_resultado_rdv_stmt,
+                &mut historico_codigos_carga_adr,
+                &mut eleicoes_adr,
+                &mut votos_cargos_adr,
+                &mut votos_adr
+            ).unwrap();
+            
+            //wait 1s for testing
+            // std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+
+    });
+
+
+    // Wait for the zip crawler to finish
+    db_inserter_handle.join().expect("Database inserter thread panicked");
+    zip_crawler_handle.join().expect("Zip crawler thread panicked");
+    println!("Finished processing zip archives and inserting data into DuckDB database");
+
+}

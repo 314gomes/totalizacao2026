@@ -1,0 +1,160 @@
+{# =========================================================================
+   Recursive helper: yields (path, check_expr) for every check in a tree node,
+   including `IS NOT NULL` checks when `nullable` is omitted or `false`.
+   - `path` is the dot-separated SQL path (e.g. "id.municipioZona.municipio").
+   - `node` is a dict with kind in {"leaf", "struct", "union"}.
+   ========================================================================= #}
+{%- macro collect_checks(path, node) -%}
+  {%- set kind = node.get("kind") -%}
+  {%- set is_not_null = (node.get("nullable") is not defined) or (node.get("nullable") == false) -%}
+  {%- if kind == "leaf" -%}
+    {%- if is_not_null and path -%}
+      {{- path ~ "\x1f" ~ path ~ " IS NOT NULL\x1e" -}}
+    {%- endif -%}
+    {%- for chk in node.get("checks", []) -%}
+      {{- path ~ "\x1f" ~ chk.replace("{column}", path) ~ "\x1e" -}}
+    {%- endfor -%}
+  {%- elif kind == "struct" -%}
+    {%- if is_not_null and path -%}
+      {{- path ~ "\x1f" ~ path ~ " IS NOT NULL\x1e" -}}
+    {%- endif -%}
+    {%- for fname, fnode in (node.get("fields", {}) | dictsort) -%}
+      {%- set next_path = (path ~ "." ~ fname) if path else fname -%}
+      {{- collect_checks(next_path, fnode) -}}
+    {%- endfor -%}
+  {%- elif kind == "union" -%}
+    {%- if is_not_null and path -%}
+      {{- path ~ "\x1f" ~ path ~ " IS NOT NULL\x1e" -}}
+    {%- endif -%}
+    {%- for vname, vnode in (node.get("variants", {}) | dictsort) -%}
+      {%- set vpath = path ~ "." ~ vname -%}
+      {%- set vkind = vnode.get("kind") -%}
+      {%- set v_not_null = (vnode.get("nullable") is not defined) or (vnode.get("nullable") == false) -%}
+      {%- if vkind == "leaf" -%}
+        {%- if v_not_null -%}
+          {{- path ~ "\x1f(union_tag(" ~ path ~ ") != '" ~ vname ~ "' OR (" ~ vpath ~ " IS NOT NULL))\x1e" -}}
+        {%- endif -%}
+        {%- for chk in vnode.get("checks", []) -%}
+          {%- set expr = chk.replace("{column}", vpath) -%}
+          {{- path ~ "\x1f(union_tag(" ~ path ~ ") != '" ~ vname ~ "' OR (" ~ expr ~ "))\x1e" -}}
+        {%- endfor -%}
+      {%- elif vkind in ["struct", "union"] -%}
+        {%- if v_not_null -%}
+          {{- path ~ "\x1f(union_tag(" ~ path ~ ") != '" ~ vname ~ "' OR (" ~ vpath ~ " IS NOT NULL))\x1e" -}}
+        {%- endif -%}
+        {%- set sub_raw = collect_checks(vpath, vnode) -%}
+        {%- for item in sub_raw.split("\x1e") if item -%}
+          {%- set parts = item.split("\x1f", 1) -%}
+          {{- path ~ "\x1f(union_tag(" ~ path ~ ") != '" ~ vname ~ "' OR (" ~ parts[1] ~ "))\x1e" -}}
+        {%- endfor -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+
+{# =========================================================================
+   Formats a boolean check expression (without outer `CHECK (...)`) so nested
+   union_tag(...) clauses break cleanly across lines without duplicating `CHECK`.
+   ========================================================================= #}
+{%- macro format_check_expr(expr) -%}
+  {%- set tag_prefix = "(union_tag(" -%}
+  {%- if expr.startswith(tag_prefix) and ") != '" in expr and " OR (" in expr and expr.endswith("))") -%}
+    {%- set after_prefix = expr[tag_prefix | length:] -%}
+    {%- set tag_expr, rest = after_prefix.split(") != '", 1) -%}
+    {%- set vname, inner_raw = rest.split("' OR (", 1) -%}
+    {%- set inner = inner_raw[:-2] -%}
+    {%- set formatted_inner = format_check_expr(inner) | trim -%}
+(union_tag({{ tag_expr }}) != '{{ vname }}'
+        OR
+        ({{ formatted_inner | replace("\n", "\n        ") }}))
+  {%- else -%}
+{{ expr }}
+  {%- endif -%}
+{%- endmacro -%}
+
+{%- macro format_check(expr) -%}
+  {%- set body = format_check_expr(expr) | trim -%}
+  {%- if "\n" in body -%}
+CHECK (
+        {{ body | replace("\n", "\n        ") }}
+    )
+  {%- else -%}
+CHECK ({{ body }})
+  {%- endif -%}
+{%- endmacro -%}
+
+-- ============================================================================
+-- CUSTOM TYPES
+-- ============================================================================
+
+{%- for t in types %}
+{%- if t.sqltype == "ENUM" %}
+CREATE TYPE {{ t.name }} AS ENUM (
+{%- for val in t.get("values", []) %}
+    '{{ val }}'{% if not loop.last %},{% endif %}
+{%- endfor %}
+);
+
+
+{%- elif t.sqltype == "STRUCT" %}
+CREATE TYPE {{ t.name }} AS STRUCT (
+{%- for m in t.members %}
+    {{ m.name }} {{ m.sqltype }}{% if not loop.last %},{% endif %}
+{%- endfor %}
+);
+
+{%- elif t.sqltype == "UNION" %}
+CREATE TYPE {{ t.name }} AS UNION (
+{%- for m in t.members %}
+    {{ m.name }} {{ m.sqltype }}{% if not loop.last %},{% endif %}
+{%- endfor %}
+);
+
+{%- else %}
+CREATE TYPE {{ t.name }} AS {{ t.sqltype }};
+
+{%- endif %}
+{% endfor %}
+
+-- ============================================================================
+-- TABLES
+-- ============================================================================
+
+{% for tbl in tables %}
+{%- set pk = tbl.get("primary_key", []) -%}
+{%- set fk = tbl.get("foreign_keys") -%}
+{%- set fk_cols = (fk.get("columns", []) | map(attribute="name_in_current_table") | list) if fk else [] -%}
+{%- set rfields = (tbl.get("restrictions", {})).get("fields", {}) -%}
+{%- set raw_checks = [] -%}
+{%- for cname, cnode in rfields.items() -%}
+  {%- if cname not in fk_cols -%}
+    {%- set c_stream = collect_checks(cname, cnode) -%}
+    {%- for entry in c_stream.split("\x1e") if entry -%}
+      {%- set _ = raw_checks.append(entry.split("\x1f", 1)[1]) -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- set unique_checks = raw_checks | unique | list -%}
+CREATE TABLE {{ tbl.name }} (
+{%- for col in tbl.columns %}
+  {%- set is_not_null = (col.get("nullable", false) == false) or (col.name in pk) %}
+    {{ col.name }} {{ col.sqltype }}{% if is_not_null %} NOT NULL{% endif %}{% if unique_checks or pk or fk or not loop.last %},{% endif %}
+{%- endfor %}
+{%- for chk_expr in unique_checks %}
+    {{ format_check(chk_expr) | trim }}{% if pk or fk or not loop.last %},{% endif %}
+{%- endfor %}
+{%- if pk %}
+    PRIMARY KEY (
+        {{ pk | join(",\n        ") }}
+    ){% if fk %},{% endif %}
+{%- endif %}
+{%- if fk %}
+    FOREIGN KEY (
+        {{ fk.columns | map(attribute="name_in_current_table") | join(",\n        ") }}
+    ) REFERENCES {{ fk.references_table }} (
+        {{ fk.columns | map(attribute="name_in_referenced_table") | join(",\n        ") }}
+    )
+{%- endif %}
+);
+
+{% endfor %}
