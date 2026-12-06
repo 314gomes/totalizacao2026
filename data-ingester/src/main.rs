@@ -174,6 +174,8 @@ fn iterate_zip_archives(
 }
 
 fn main() {
+    let start = std::time::Instant::now();
+
     // create duckdb connection
     let db_path = "../duckdb/database.db";
 
@@ -267,5 +269,6 @@ fn main() {
     zip_crawler_handle
         .join()
         .expect("Zip crawler thread panicked");
-    println!("Finished processing zip archives and inserting data into DuckDB database");
+
+    println!("Finished processing {} zip archives and inserting data into DuckDB database. Operation lasted {} seconds.", zip_archives.len(), start.elapsed().as_secs());
 }
