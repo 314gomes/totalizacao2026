@@ -394,6 +394,10 @@ def solve_references(schema):
 			t['columns'] = flattened_pk + t['columns']
 			# substitute the flattened primary key column names in the table's primary key
 			t['primary_key'] = [col['name'] for col in flattened_pk]
+			# if generating table for entidadeResultadoRDV, remove "local" from PK
+			# it does not seem to be necessary as it is not even used in file names
+			if t['name'] == 'entidadeResultadoRDV':
+				t['primary_key'] = [col for col in t['primary_key'] if col != 'rdv_identificacao_local']
 		
 
 		if 'references' in t and t['references'] is not None:
@@ -433,36 +437,6 @@ def solve_references(schema):
 				})
 				if i_have_pk:
 					t['primary_key'].insert(0, column_name_in_current_table)
-
-"""
-My inspiration for the restrictions:
-restrictions_tree = {
-    "payload": {
-        "kind": "union",
-        "variants": {
-            "code": {
-                "kind": "leaf",
-                "checks": ["{column} BETWEEN 1 AND 999"],
-            },
-            "label": {
-                "kind": "leaf",
-                "checks": ["LENGTH({column}) BETWEEN 1 AND 50"],
-            },
-            "meta": {
-                "kind": "struct",
-                "fields": {
-                    "version": {
-                        "kind": "leaf",
-                        "checks": ["{column}.version >= 1"],
-                    }
-                },
-            },
-        },
-    }
-}
-"""
-
-
 
 def solve_restrictions(schema):
 	restrictions_dict = {}

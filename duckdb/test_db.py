@@ -2,7 +2,7 @@ from pathlib import Path
 import duckdb
 
 if __name__ == "__main__":
-	with duckdb.connect("database.db") as con:
+	with duckdb.connect("database.db", read_only = True) as con:
 		# con.sql("SHOW TABLES;").show()
 		con.sql("""
 		SELECT * FROM entidadeResultadoRDV;
@@ -41,4 +41,16 @@ if __name__ == "__main__":
 		con.sql("""
 		SELECT digitacao, COUNT(*) FROM votos WHERE votosCargos_idCargo_typeEnum = 'cargoConstitucional' AND votosCargos_idCargo_value = 1 GROUP BY digitacao
 		ORDER BY COUNT(*) DESC;
+		""").show()
+
+		# count how many log lines were processed
+		con.sql("""
+			SELECT COUNT(*) as log_lines_count
+			FROM logurna_staging;
+		""").show()
+
+		# count how many votes appear in the log lines
+		con.sql("""
+			SELECT COUNT(*) as votes_count_from_logs FROM logurna_staging
+			WHERE logurna_staging.log_message == 'O voto do eleitor foi computado'
 		""").show()

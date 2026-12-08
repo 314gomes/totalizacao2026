@@ -1,7 +1,14 @@
 use crate::rdv::modulo_registro_digital_voto::{self as rdv_module, VotosCargo};
 
 use duckdb::{self as duckdb, ToSql, params};
+use std::io;
 use std::str;
+
+fn from_utf8(bytes: &[u8]) -> duckdb::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|error| {
+        duckdb::Error::FromSqlConversionFailure(0, duckdb::types::Type::Text, Box::new(error))
+    })
+}
 
 pub const ENTIDADE_RESULTADO_RDV_TEMPLATE: &str = "
 INSERT INTO entidadeResultadoRDV (
@@ -90,7 +97,17 @@ VALUES (
 
 impl rdv_module::DataHoraJE {
     fn to_sql(&self) -> duckdb::Result<duckdb::types::ToSqlOutput<'_>> {
-        let s = std::str::from_utf8(&self.0).unwrap();
+        let s = from_utf8(&self.0)?;
+        if s.len() != 15 || !s.is_ascii() {
+            return Err(duckdb::Error::FromSqlConversionFailure(
+                0,
+                duckdb::types::Type::Text,
+                Box::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Expected timestamp in YYYYMMDDTHHMMSS format, got {s:?}"),
+                )),
+            ));
+        }
         // Convert "YYYYMMDDTHHMMSS" -> "YYYY-MM-DD HH:MM:SS"
         let iso = format!(
             "{}-{}-{} {}:{}:{}",
@@ -243,7 +260,7 @@ impl rdv_module::EntidadeResultadoRDV {
             self.cabecalho.id_eleitoral.to_sql()?,
             // urna
             format!("{:?}", self.urna.tipo_urna),
-            std::str::from_utf8(&self.urna.versao_votacao).unwrap(),
+            from_utf8(&self.urna.versao_votacao)?,
             // urna.correspondenciaResultado.identificacao (IdentificacaoUrna UNION)
             self.urna
                 .correspondencia_resultado
@@ -266,39 +283,36 @@ impl rdv_module::EntidadeResultadoRDV {
             self.urna.correspondencia_resultado.carga.numero_serie_fc.0[1],
             self.urna.correspondencia_resultado.carga.numero_serie_fc.0[2],
             self.urna.correspondencia_resultado.carga.numero_serie_fc.0[3],
-            std::str::from_utf8(
+            from_utf8(
                 &self
                     .urna
                     .correspondencia_resultado
                     .carga
                     .identificador_gerador_midia
                     .nome
-            )
-            .unwrap(),
-            std::str::from_utf8(
+            )?,
+            from_utf8(
                 &self
                     .urna
                     .correspondencia_resultado
                     .carga
                     .identificador_gerador_midia
                     .serial_certificado_tpm
-            )
-            .unwrap(),
-            std::str::from_utf8(
+            )?,
+            from_utf8(
                 &self
                     .urna
                     .correspondencia_resultado
                     .carga
                     .identificador_gerador_midia
                     .serial_instalacao
-            )
-            .unwrap(),
+            )?,
             self.urna
                 .correspondencia_resultado
                 .carga
                 .data_hora_carga
                 .to_sql()?,
-            std::str::from_utf8(&self.urna.correspondencia_resultado.carga.codigo_carga).unwrap(),
+            from_utf8(&self.urna.correspondencia_resultado.carga.codigo_carga)?,
             // urna trailing fields
             format!("{:?}", self.urna.tipo_arquivo),
             // self.urna.numero_serie_fv.0.as_ref(),
@@ -324,12 +338,12 @@ impl rdv_module::EntidadeResultadoRDV {
         for historico in &self.rdv.historico_codigos_carga {
             historico_adr.append_row(params![
                 key.secao,
-                key.local,
+                // key.local,
                 key.zona,
                 key.municipio,
                 key.fase,
                 key.pleito,
-                std::str::from_utf8(historico).unwrap(),
+                from_utf8(historico)?,
             ])?;
         }
 
@@ -403,7 +417,7 @@ impl rdv_module::Eleicoes {
             let origem_votos = origem_votos.map(|value| format!("{value:?}"));
             eleicoes_adr.append_row(params![
                 key.secao,
-                key.local,
+                // key.local,
                 key.zona,
                 key.municipio,
                 key.fase,
@@ -429,7 +443,7 @@ impl rdv_module::Eleicoes {
                     key.fase,
                     key.municipio,
                     key.zona,
-                    key.local,
+                    // key.local,
                     key.secao,
                     cargo.id_cargo.context_type_id(),
                     cargo.id_cargo.into_u8(),
@@ -465,7 +479,7 @@ impl rdv_module::Eleicoes {
                         cargo.id_cargo.into_u8(),
                         cargo.id_cargo.context_type_id(),
                         key.secao,
-                        key.local,
+                        // key.local,
                         key.zona,
                         key.municipio,
                         key.fase,
@@ -516,4 +530,142 @@ pub fn insert_batch(
     votos_adr.flush()?;
 
     Ok(())
+}
+
+pub struct LogurnaStagingRow {
+    pub rdv_pleito: u32,
+    pub rdv_fase: String,
+    pub rdv_identificacao_municipio_zona_municipio: u32,
+    pub rdv_identificacao_municipio_zona_zona: u16,
+    // pub rdv_identificacao_local: u16,
+    pub rdv_identificacao_secao: u16,
+
+    pub log_internal_filename: String,
+    pub log_line_number: u64,
+
+    pub log_timestamp: chrono::NaiveDateTime,
+    pub log_level: String,
+    pub log_ballot_internal_number: u32,
+    pub log_subsystem: String,
+    pub log_message: String,
+    pub log_checksum: u64,
+}
+// build from filename and log line
+impl LogurnaStagingRow {
+    pub fn new(
+        filename: &str,
+        internal_filename: &str,
+        log_line_number: u64,
+        line: &str,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let invalid_data = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+
+        let my_rdv_fase = if filename.starts_with('o') {
+            "oficial".into()
+        } else {
+            "simulado".into()
+        };
+
+        let my_rdv_pleito = filename
+            .get(1..6)
+            .ok_or_else(|| invalid_data(format!("Invalid log filename: {filename:?}")))?
+            .parse()
+            .map_err(|error| {
+                invalid_data(format!(
+                    "Invalid pleito in log filename {filename:?}: {error}"
+                ))
+            })?;
+        let my_rdv_identificacao_municipio_zona_municipio = filename
+            .get(8..13)
+            .ok_or_else(|| invalid_data(format!("Invalid log filename: {filename:?}")))?
+            .parse()
+            .map_err(|error| {
+                invalid_data(format!(
+                    "Invalid municipality in log filename {filename:?}: {error}"
+                ))
+            })?;
+        let my_rdv_identificacao_municipio_zona_zona = filename
+            .get(13..17)
+            .ok_or_else(|| invalid_data(format!("Invalid log filename: {filename:?}")))?
+            .parse()
+            .map_err(|error| {
+                invalid_data(format!(
+                    "Invalid zone in log filename {filename:?}: {error}"
+                ))
+            })?;
+        let my_rdv_identificacao_secao = filename
+            .get(17..21)
+            .ok_or_else(|| invalid_data(format!("Invalid log filename: {filename:?}")))?
+            .parse()
+            .map_err(|error| {
+                invalid_data(format!(
+                    "Invalid section in log filename {filename:?}: {error}"
+                ))
+            })?;
+
+        let parts = line.split('\t').collect::<Vec<&str>>();
+        let field = |index: usize, name: &str| {
+            parts.get(index).copied().ok_or_else(|| {
+                invalid_data(format!(
+                    "Missing {name} field in {internal_filename}:{log_line_number}"
+                ))
+            })
+        };
+
+        let my_log_timestamp =
+            chrono::NaiveDateTime::parse_from_str(field(0, "timestamp")?, "%d/%m/%Y %H:%M:%S")?;
+        let my_log_level = field(1, "level")?;
+        let my_log_ballot_internal_number = field(2, "ballot number")?.parse()?;
+        let my_log_subsystem = field(3, "subsystem")?;
+        let my_log_message = field(4, "message")?;
+        // formatted as hexadecimal string
+        let my_log_checksum = u64::from_str_radix(field(5, "checksum")?, 16)?;
+
+        Ok(Self {
+            rdv_pleito: my_rdv_pleito,
+            rdv_fase: my_rdv_fase,
+            rdv_identificacao_municipio_zona_municipio:
+                my_rdv_identificacao_municipio_zona_municipio,
+            rdv_identificacao_municipio_zona_zona: my_rdv_identificacao_municipio_zona_zona,
+            // rdv_identificacao_local: my_rdv_identificacao_local,
+            rdv_identificacao_secao: my_rdv_identificacao_secao,
+
+            log_internal_filename: internal_filename.into(),
+            log_line_number: log_line_number,
+
+            log_timestamp: my_log_timestamp,
+            log_level: my_log_level.into(),
+            log_ballot_internal_number: my_log_ballot_internal_number,
+            log_subsystem: my_log_subsystem.into(),
+            log_message: my_log_message.into(),
+            log_checksum: my_log_checksum,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LogurnaStagingRow;
+
+    #[test]
+    fn rejects_short_log_filenames() {
+        let result = LogurnaStagingRow::new("short", "logd.dat", 1, "");
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn reports_missing_log_fields() {
+        let result = LogurnaStagingRow::new(
+            "o12345_01234500010001",
+            "logd.dat",
+            1,
+            "01/01/2026 00:00:00",
+        );
+
+        assert!(matches!(
+            result,
+            Err(error) if error.to_string().contains("Missing level field")
+        ));
+    }
 }

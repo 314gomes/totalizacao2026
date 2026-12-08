@@ -6,13 +6,14 @@ use crate::rdv::modulo_registro_digital_voto as rdv_module;
 
 mod column_structs;
 
-use duckdb::{self};
+use duckdb::{self, params};
 
 use clap::Parser;
 use crossbeam;
+use std::io;
 use std::path::PathBuf;
 
-const RDV_BUFFER_SIZE: usize = 2048;
+const RDV_BUFFER_SIZE: usize = 128;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -44,6 +45,8 @@ fn insert_batch(
     votos_cargos_adr: &mut duckdb::Appender<'_>,
     votos_adr: &mut duckdb::Appender<'_>,
 ) -> duckdb::Result<()> {
+    println!("Inserting batch of {} RDV records", batch.len());
+
     conn.execute_batch("BEGIN TRANSACTION;")?;
 
     if let Err(error) = column_structs::insert_batch(
@@ -61,10 +64,24 @@ fn insert_batch(
     conn.execute_batch("COMMIT;")
 }
 
+fn channel_closed(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, message.to_owned())
+}
+
+fn thread_panic_error(name: &str, payload: Box<dyn std::any::Any + Send>) -> io::Error {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&'static str>().copied())
+        .unwrap_or("unknown panic payload");
+    io::Error::other(format!("{name} thread panicked: {message}"))
+}
+
 fn iterate_zip_archives(
     zip_archives: &[PathBuf],
     db_work_tx: crossbeam::channel::Sender<rdv_module::EntidadeResultadoRDV>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    logurna_work_tx: crossbeam::channel::Sender<Vec<column_structs::LogurnaStagingRow>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // use buffer with fixed number of elements
     // the largest files do not surpass 25kb uncompressed
     // having a list of 100 buffers, each with 25kb should be enough
@@ -72,13 +89,14 @@ fn iterate_zip_archives(
     let n_buffs = 100;
     let initial_buff_size = 25 * 1024;
 
-    let (work_tx, work_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
-    let (free_tx, free_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
+    let (work_tx, rdv_work_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
+    let (rdv_free_tx, free_rx) = crossbeam::channel::bounded::<(String, Vec<u8>)>(n_buffs);
+    let (worker_error_tx, worker_error_rx) = crossbeam::channel::unbounded::<String>();
 
     for _ in 0..n_buffs {
-        free_tx
+        rdv_free_tx
             .send((String::new(), Vec::with_capacity(initial_buff_size)))
-            .unwrap();
+            .map_err(|_| channel_closed("Buffer queue closed during initialization"))?;
     }
 
     let mut workers = Vec::new();
@@ -126,114 +144,157 @@ fn iterate_zip_archives(
 
         let mut zip = zip::ZipArchive::new(reader)?;
 
-        for i in 0..zip.len() {
-            // automatically create workers depending on
-            // - CPU usage
-            // - how full is the database insertion queue
-            // - how full is the free buffer queue
+        for worker_id in 0..4 {
+            let rx = rdv_work_rx.clone();
+            let ret_tx = rdv_free_tx.clone();
 
-            let mut will_create_new_worker: bool = true;
+            let db_tx = db_work_tx.clone();
+            let logurna_tx = logurna_work_tx.clone();
+            let worker_error_tx = worker_error_tx.clone();
 
-            if workers.len() >= 4 {
-                will_create_new_worker = false;
-                // println!("Not creating new worker due to max workers reached: {}", workers.len());
-            }
+            workers.push(std::thread::Builder::new()
+            .name(format!("worker-{}", worker_id))
+            .spawn(move || {
+                let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
-            // sys.refresh_cpu_usage();
-            // let avg: f32 = sys.global_cpu_usage();
+                let mut log_decompressed = Vec::with_capacity(initial_buff_size);
 
-            // if avg > 95.0 {
-            //     will_create_new_worker = false;
-            //     // println!("Not creating new worker due to high CPU usage: {}%", avg);
-            // }
+                while let Ok(mut buf) = rx.recv() {
+                    let mut log_rows = Vec::new();
 
-            // if db_work_tx.len() > 50 {
-            //     will_create_new_worker = false;
-            //     // println!("Not creating new worker due to high database queue length: {}", db_work_tx.len());
-            // }
+                    if buf.0.ends_with("-rdv.dat") {
+                        // wait for a free buffer
+                        let rdv_buf;
 
-            // if free_rx.len() < 50 {
-            //     will_create_new_worker = false;
-            //     // println!("Not creating new worker due to low free buffer queue length: {}", free_rx.len());
-            // }
+                        rdv_buf = ber::decode(&buf.1)?;
+                        // println!("Worker {worker_id} parsed rdv: {:?}", rdv);
 
-            if will_create_new_worker {
-                let rx = work_rx.clone();
-                let ret_tx = free_tx.clone();
+                        // send to db
+                        db_tx
+                            .send(rdv_buf)
+                            .map_err(|_| channel_closed("RDV database queue closed"))?;
+                    }
+                    else if buf.0.ends_with("-log.jez") {
+                        // this is a compressed text file.
+                        let mut root_jez_file_reader = zip::read::ZipArchive::new(std::io::Cursor::new(&buf.1))
+                            ?;
 
-                let db_tx = db_work_tx.clone();
+                        for i in 0..root_jez_file_reader.len() {
+                            let mut internal_file = root_jez_file_reader.by_index(i)?;
+                            let internal_filename = internal_file.name()?.into_owned();
 
-                // println!(
-                //     "Creating new worker with id: {}. Current CPU usage: {}%. Database queue length: {}. Free buffer queue length: {}.",
-                //     worker_id,
-                //     avg,
-                //     db_work_tx.len(),
-                //     free_rx.len()
-                // );
+                            if internal_filename == "logd.dat" {
+                                // this is a text file, read it to buffer
+                                internal_file.read_to_end(&mut log_decompressed)?;
+                            }
+                            else {
+                                // this is its own .jez or .zip file. one more level of decompression required.
+                                let mut iner_jez_zip_buf = Vec::new();
+                                internal_file.read_to_end(&mut iner_jez_zip_buf)?;
+                                // Process the decompressed buffer
+                                let mut iner_jez_zip_reader = zip::read::ZipArchive::new(std::io::Cursor::new(&iner_jez_zip_buf))
+                                    ?;
+                                // If the inner file count is different from 1 we have a problem.
+                                if iner_jez_zip_reader.len() != 1 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "Unexpected inner file count while processing {} inside of {}. File count was {}, but we expected 1",
+                                            internal_filename,
+                                            buf.0,
+                                            iner_jez_zip_reader.len()
+                                        ),
+                                    ).into());
+                                }
 
-                workers.push(std::thread::spawn(move || {
-                    while let Ok(mut buf) = rx.recv() {
-                        // println!("Worker {worker_id} read: {}", buf.0);
+                                let mut inner_file = iner_jez_zip_reader.by_index(0)?;
+                                inner_file.read_to_end(&mut log_decompressed)?;
+                            }
 
-                        // wait for free db
+                            // decode de buffer to string using windows-1252 encoding
+                            let log_string = encoding_rs::WINDOWS_1252.decode(&log_decompressed).0;
 
-                        // these are going to either transmit to the database or directly use the connection...
-                        if buf.0.ends_with("-rdv.dat") {
-                            // wait for a free buffer
-                            let rdv_buf;
+                            // parse each line of the log file
+                            for (line_number, line) in log_string.lines().enumerate() {
+                                let log_row = column_structs::LogurnaStagingRow::new(
+                                    &buf.0,
+                                    &internal_filename,
+                                    (line_number + 1) as u64,
+                                    line
+                                );
+                                log_rows.push(log_row?);
+                            }
 
-                            rdv_buf = ber::decode(&buf.1).unwrap();
-                            // println!("Worker {worker_id} parsed rdv: {:?}", rdv);
-
-                            // send to db
-                            db_tx.send(rdv_buf).unwrap();
+                            log_decompressed.clear();
                         }
 
-                        // transmit the cleared buffer back to the free channel
-                        buf.0.clear();
-                        buf.1.clear();
-
-                        let _ = ret_tx.send(buf);
-
-                        // wait 1s for testing
-                        // std::thread::sleep(std::time::Duration::from_secs(1));
+                        // send to db
+                        logurna_tx
+                            .send(log_rows)
+                            .map_err(|_| channel_closed("Log database queue closed"))?;
                     }
-                }));
-                worker_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
 
+                    // transmit the cleared buffer back to the free channel
+                    buf.0.clear();
+                    buf.1.clear();
+
+                    // Worker may still be alive when the main thread has finished.
+                    let _ = ret_tx
+                        .send(buf);
+
+                }
+
+                Ok(())
+                })();
+                if let Err(error) = &result {
+                    let _ = worker_error_tx.send(error.to_string());
+                }
+                result
+            })?);
+            worker_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        for i in 0..zip.len() {
             let mut file = zip.by_index(i)?;
             let name = file.name()?.to_string();
 
-            // if name.ends_with("-rdv.dat") | name.ends_with("-log.jez") {
-            if name.ends_with("-rdv.dat") {
-                // only rdv for now
+            if name.ends_with("-rdv.dat") | name.ends_with("-log.jez") {
                 // println!("Found file: {}", name);
                 // get a free buffer from the free channel
-                let mut buf = free_rx.recv().unwrap();
+                let mut buf = crossbeam::select! {
+                    recv(free_rx) -> buffer => buffer?,
+                    recv(worker_error_rx) -> error => {
+                        let error = error.map_err(|_| channel_closed("Worker error channel closed"))?;
+                        return Err(io::Error::other(format!("RDV worker failed: {error}")).into());
+                    }
+                };
                 // read the file into the buffer
-                file.read_to_end(&mut buf.1).unwrap();
+                file.read_to_end(&mut buf.1)?;
                 buf.0 = name;
                 // send the buffer to the work channel
-                work_tx.send(buf).unwrap();
+                work_tx
+                    .send(buf)
+                    .map_err(|_| channel_closed("RDV worker queue closed"))?;
             }
         }
     }
 
-    drop(work_rx);
+    drop(rdv_work_rx);
     drop(work_tx);
     drop(free_rx);
-    drop(free_tx);
+    drop(rdv_free_tx);
 
     monitor_stop_tx
         .send(())
-        .map_err(|_| "Queue monitor thread stopped unexpectedly")?;
+        .map_err(|_| channel_closed("Queue monitor thread stopped unexpectedly"))?;
     monitor_handle
         .join()
-        .map_err(|_| "Queue monitor thread panicked")?;
+        .map_err(|payload| thread_panic_error("Queue monitor", payload))?;
 
     for worker in workers {
-        worker.join().map_err(|_| "RDV worker thread panicked")?;
+        worker
+            .join()
+            .map_err(|payload| thread_panic_error("RDV worker", payload))??;
     }
 
     Ok(())
@@ -247,7 +308,9 @@ fn queue_fullness(len: usize, capacity: usize) -> usize {
     }
 }
 
-fn expand_zip_patterns(patterns: &[String]) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+fn expand_zip_patterns(
+    patterns: &[String],
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
     let mut zip_archives = Vec::new();
 
     for pattern in patterns {
@@ -265,11 +328,10 @@ fn expand_zip_patterns(patterns: &[String]) -> Result<Vec<PathBuf>, Box<dyn std:
     Ok(zip_archives)
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let start = std::time::Instant::now();
     let args = Args::parse();
-    let zip_archives =
-        expand_zip_patterns(&args.zip_archives).expect("Failed to expand zip archive patterns");
+    let zip_archives = expand_zip_patterns(&args.zip_archives)?;
     let zip_archive_count = zip_archives.len();
 
     // create duckdb connection
@@ -277,87 +339,127 @@ fn main() {
 
     // quit if database file already exists
     if db_path.exists() {
-        panic!("Database file already exists!: {}", db_path.display());
-        // remove
-        // std::fs::remove_file(db_path).expect("Failed to remove existing database file");
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Database file already exists: {}", db_path.display()),
+        )
+        .into());
     }
 
-    let config = duckdb::Config::default()
-        .max_memory("200MB")
-        .expect("Invalid memory size")
-        .threads(4)
-        .expect("Invalid thread number");
+    let config = duckdb::Config::default().max_memory("200MB")?.threads(4)?;
 
-    let conn = duckdb::Connection::open_with_flags(&db_path, config)
-        .expect("Failed to open DuckDB connection");
+    let conn = duckdb::Connection::open_with_flags(&db_path, config)?;
 
-    conn.execute("SET preserve_insertion_order = false;", [])
-        .unwrap();
+    conn.execute("SET preserve_insertion_order = false;", [])?;
 
     for schema_def_file in &args.schema_def_files {
-        let schema_def = std::fs::read_to_string(schema_def_file)
-            .expect("Failed to read schema definition file");
-        conn.execute_batch(&schema_def)
-            .expect("Failed to define schema in DuckDB database");
+        let schema_def = std::fs::read_to_string(schema_def_file)?;
+        conn.execute_batch(&schema_def)?;
     }
 
+    // constant for communication channel size
+    const CHANNEL_CAP: usize = 10;
+
     // create communcation channel for the workers to send data to the database
-    let (db_work_tx, db_work_rx) =
-        crossbeam::channel::bounded::<rdv_module::EntidadeResultadoRDV>(100);
+    let (rdv_db_work_tx, rdv_db_work_rx) =
+        crossbeam::channel::bounded::<rdv_module::EntidadeResultadoRDV>(CHANNEL_CAP);
+
+    // create communication channel for the logurna_staging table
+    let (logurna_db_work_tx, logurna_db_work_rx) =
+        crossbeam::channel::bounded::<Vec<column_structs::LogurnaStagingRow>>(CHANNEL_CAP);
 
     // fill the free channel with empty buffers
 
     // create new thread to iterate over zip archives
-    let zip_crawler_handle = std::thread::spawn(move || {
-        iterate_zip_archives(&zip_archives, db_work_tx)
-            .expect("Failed to iterate over zip archives");
-    });
+    let zip_crawler_handle = std::thread::Builder::new()
+        .name("zip-crawler".to_owned())
+        .spawn(move || iterate_zip_archives(&zip_archives, rdv_db_work_tx, logurna_db_work_tx))?;
 
     // create new thread to receive data from workers and insert into database
-    let db_inserter_handle = std::thread::spawn(move || {
-        let mut entidade_resultado_rdv_stmt = conn
-            .prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)
-            .unwrap();
-        let mut historico_codigos_carga_adr = conn.appender("historicoCodigosCarga").unwrap();
-        let mut eleicoes_adr = conn.appender("eleicoes").unwrap();
-        let mut votos_cargos_adr = conn.appender("votosCargos").unwrap();
-        let mut votos_adr = conn.appender("votos").unwrap();
+    let db_inserter_handle = std::thread::Builder::new()
+        .name("database-inserter".to_owned())
+        .spawn(
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                let mut entidade_resultado_rdv_stmt =
+                    conn.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
+                let mut historico_codigos_carga_adr = conn.appender("historicoCodigosCarga")?;
+                let mut eleicoes_adr = conn.appender("eleicoes")?;
+                let mut votos_cargos_adr = conn.appender("votosCargos")?;
+                let mut votos_adr = conn.appender("votos")?;
 
-        let mut batch = Vec::with_capacity(RDV_BUFFER_SIZE);
-        while let Ok(rdv) = db_work_rx.recv() {
-            batch.push(rdv);
-            if batch.len() == RDV_BUFFER_SIZE {
-                insert_batch(
-                    &conn,
-                    &batch,
-                    &mut entidade_resultado_rdv_stmt,
-                    &mut historico_codigos_carga_adr,
-                    &mut eleicoes_adr,
-                    &mut votos_cargos_adr,
-                    &mut votos_adr,
-                )
-                .expect("Failed to insert RDV batch");
-                batch.clear();
-            }
-        }
+                let mut logs_adr = conn.appender("logurna_staging")?;
 
-        if !batch.is_empty() {
-            insert_batch(
-                &conn,
-                &batch,
-                &mut entidade_resultado_rdv_stmt,
-                &mut historico_codigos_carga_adr,
-                &mut eleicoes_adr,
-                &mut votos_cargos_adr,
-                &mut votos_adr,
-            )
-            .expect("Failed to insert final RDV batch");
-        }
-    });
+                let mut batch = Vec::with_capacity(RDV_BUFFER_SIZE);
 
+                while let Ok(rdv) = rdv_db_work_rx.recv() {
+                    batch.push(rdv);
+
+                    let mylogs = logurna_db_work_rx.recv().map_err(|_| {
+                        channel_closed("Log database queue closed before the matching RDV")
+                    })?;
+                    // batch_logs.push(mylogs);
+
+                    conn.execute_batch("BEGIN TRANSACTION;")?;
+
+                    for row in mylogs {
+                        logs_adr.append_row(params![
+                            row.rdv_pleito,
+                            row.rdv_fase,
+                            row.rdv_identificacao_municipio_zona_municipio,
+                            row.rdv_identificacao_municipio_zona_zona,
+                            // row.rdv_identificacao_local,
+                            row.rdv_identificacao_secao,
+                            row.log_internal_filename,
+                            row.log_line_number,
+                            row.log_timestamp,
+                            row.log_level,
+                            row.log_ballot_internal_number,
+                            row.log_subsystem,
+                            row.log_message,
+                            row.log_checksum,
+                        ])?;
+                    }
+                    logs_adr.flush()?;
+
+                    conn.execute_batch("COMMIT")?;
+
+                    if batch.len() == RDV_BUFFER_SIZE {
+                        insert_batch(
+                            &conn,
+                            &batch,
+                            &mut entidade_resultado_rdv_stmt,
+                            &mut historico_codigos_carga_adr,
+                            &mut eleicoes_adr,
+                            &mut votos_cargos_adr,
+                            &mut votos_adr,
+                        )?;
+                        batch.clear();
+
+                        println!("Finished insertion.");
+                    }
+                }
+
+                if !batch.is_empty() {
+                    insert_batch(
+                        &conn,
+                        &batch,
+                        &mut entidade_resultado_rdv_stmt,
+                        &mut historico_codigos_carga_adr,
+                        &mut eleicoes_adr,
+                        &mut votos_cargos_adr,
+                        &mut votos_adr,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+
+    zip_crawler_handle
+        .join()
+        .map_err(|payload| thread_panic_error("Zip crawler", payload))??;
     db_inserter_handle
         .join()
-        .expect("Database inserter thread panicked");
+        .map_err(|payload| thread_panic_error("Database inserter", payload))??;
 
     println!(
         "Finished processing {} zip archives and inserting data into DuckDB database. Operation lasted {} seconds.",
@@ -365,7 +467,5 @@ fn main() {
         start.elapsed().as_secs_f64()
     );
 
-    zip_crawler_handle
-        .join()
-        .expect("Zip crawler thread panicked");
+    Ok(())
 }
