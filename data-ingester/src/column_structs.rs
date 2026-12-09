@@ -10,6 +10,11 @@ fn from_utf8(bytes: &[u8]) -> duckdb::Result<&str> {
     })
 }
 
+pub enum WorkerDataToDB {
+    RDV(rdv_module::EntidadeResultadoRDV),
+    Log(Vec<LogurnaStagingRow>),
+}
+
 pub const ENTIDADE_RESULTADO_RDV_TEMPLATE: &str = "
 INSERT INTO entidadeResultadoRDV (
     rdv_pleito,
@@ -495,39 +500,21 @@ impl rdv_module::Eleicoes {
     }
 }
 
-pub fn insert_batch(
-    batch: &[rdv_module::EntidadeResultadoRDV],
+pub fn insert_rdv_on(
+    rdv: rdv_module::EntidadeResultadoRDV,
     rdv_stmt: &mut duckdb::Statement<'_>,
     historico_adr: &mut duckdb::Appender<'_>,
     eleicoes_adr: &mut duckdb::Appender<'_>,
     votos_cargos_adr: &mut duckdb::Appender<'_>,
     votos_adr: &mut duckdb::Appender<'_>,
 ) -> duckdb::Result<()> {
-    let parent_keys = batch
-        .iter()
-        .map(rdv_module::EntidadeResultadoRDV::parent_key)
-        .collect::<Vec<_>>();
+    let parent_key = rdv.parent_key();
 
-    for (rdv, key) in batch.iter().zip(&parent_keys) {
-        rdv.insert_main_on(key, rdv_stmt)?;
-    }
-
-    for (rdv, key) in batch.iter().zip(&parent_keys) {
-        rdv.append_history_on(&key, historico_adr)?;
-        rdv.append_elections_on(&key, eleicoes_adr)?;
-    }
-    historico_adr.flush()?;
-    eleicoes_adr.flush()?;
-
-    for (rdv, key) in batch.iter().zip(&parent_keys) {
-        rdv.append_vote_cargos_on(key, votos_cargos_adr)?;
-    }
-    votos_cargos_adr.flush()?;
-
-    for (rdv, key) in batch.iter().zip(&parent_keys) {
-        rdv.append_votes_on(key, votos_adr)?;
-    }
-    votos_adr.flush()?;
+    rdv.insert_main_on(&parent_key, rdv_stmt)?;
+    rdv.append_history_on(&parent_key, historico_adr)?;
+    rdv.append_elections_on(&parent_key, eleicoes_adr)?;
+    rdv.append_vote_cargos_on(&parent_key, votos_cargos_adr)?;
+    rdv.append_votes_on(&parent_key, votos_adr)?;
 
     Ok(())
 }

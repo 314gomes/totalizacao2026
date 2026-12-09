@@ -13,11 +13,12 @@ use crossbeam;
 use std::io;
 use std::path::PathBuf;
 
-const RDV_BUFFER_SIZE: usize = 128;
 const WORKER_COUNT: usize = 4;
 const ZIP_BUFFER_COUNT: usize = 100;
 const ZIP_BUFFER_SIZE: usize = 25 * 1024;
 const DATABASE_CHANNEL_CAPACITY: usize = 10;
+const STAGING_SCHEMA: &str = "staging";
+const FINAL_SCHEMA: &str = "main";
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type ZipBuffer = (String, Vec<u8>);
@@ -43,32 +44,6 @@ struct Args {
     zip_archives: Vec<String>,
 }
 
-fn insert_batch(
-    conn: &duckdb::Connection,
-    batch: &[rdv_module::EntidadeResultadoRDV],
-    rdv_stmt: &mut duckdb::Statement<'_>,
-    historico_adr: &mut duckdb::Appender<'_>,
-    eleicoes_adr: &mut duckdb::Appender<'_>,
-    votos_cargos_adr: &mut duckdb::Appender<'_>,
-    votos_adr: &mut duckdb::Appender<'_>,
-) -> duckdb::Result<()> {
-
-    conn.execute_batch("BEGIN TRANSACTION;")?;
-
-    if let Err(error) = column_structs::insert_batch(
-        batch,
-        rdv_stmt,
-        historico_adr,
-        eleicoes_adr,
-        votos_cargos_adr,
-        votos_adr,
-    ) {
-        conn.execute_batch("ROLLBACK;")?;
-        return Err(error);
-    }
-
-    conn.execute_batch("COMMIT;")
-}
 
 fn channel_closed(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, message.to_owned())
@@ -88,19 +63,27 @@ fn iterate_zip_archives(
     work_tx: &crossbeam::channel::Sender<ZipBuffer>,
     free_rx: &crossbeam::channel::Receiver<ZipBuffer>,
     worker_error_rx: &crossbeam::channel::Receiver<String>,
+    current_zip_index: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    current_zip_archive_index: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    current_zip_archive_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    current_zip_worked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> AppResult<()> {
     for zip_archive in zip_archives {
+        current_zip_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file: std::fs::File = std::fs::File::open(zip_archive)?;
 
         let reader = std::io::BufReader::new(file);
 
         let mut zip = zip::ZipArchive::new(reader)?;
+        current_zip_archive_len.store(zip.len() as usize, std::sync::atomic::Ordering::Relaxed);
 
         for i in 0..zip.len() {
+            current_zip_archive_index.store(i, std::sync::atomic::Ordering::Relaxed);
+            
             let mut file = zip.by_index(i)?;
             let name = file.name()?.to_string();
 
-            if name.ends_with("-rdv.dat") || name.ends_with("-log.jez") {
+            if name.ends_with("-rdv.dat") || name.ends_with("-log.jez") || name.ends_with("-logsa.jez") {
                 let mut buf = crossbeam::select! {
                     recv(free_rx) -> buffer => buffer?,
                     recv(worker_error_rx) -> error => {
@@ -113,6 +96,7 @@ fn iterate_zip_archives(
                 work_tx
                     .send(buf)
                     .map_err(|_| channel_closed("RDV worker queue closed"))?;
+                current_zip_worked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -123,9 +107,9 @@ fn iterate_zip_archives(
 fn run_worker(
     rx: crossbeam::channel::Receiver<ZipBuffer>,
     free_tx: crossbeam::channel::Sender<ZipBuffer>,
-    db_tx: crossbeam::channel::Sender<rdv_module::EntidadeResultadoRDV>,
-    logurna_tx: crossbeam::channel::Sender<Vec<column_structs::LogurnaStagingRow>>,
+    db_tx: crossbeam::channel::Sender<column_structs::WorkerDataToDB>,
     worker_error_tx: crossbeam::channel::Sender<String>,
+    current_worked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> AppResult<()> {
     let result: AppResult<()> = (|| {
         let mut log_decompressed = Vec::with_capacity(ZIP_BUFFER_SIZE);
@@ -134,11 +118,11 @@ fn run_worker(
             let mut log_rows = Vec::new();
 
             if buf.0.ends_with("-rdv.dat") {
-                let rdv = ber::decode(&buf.1)?;
+                let rdv: rdv_module::EntidadeResultadoRDV= ber::decode(&buf.1)?;
                 db_tx
-                    .send(rdv)
+                    .send(column_structs::WorkerDataToDB::RDV(rdv))
                     .map_err(|_| channel_closed("RDV database queue closed"))?;
-            } else if buf.0.ends_with("-log.jez") {
+            } else if buf.0.ends_with("-log.jez") || buf.0.ends_with("-logsa.jez") {
                 let mut root_jez_file_reader =
                     zip::read::ZipArchive::new(std::io::Cursor::new(&buf.1))?;
 
@@ -182,14 +166,15 @@ fn run_worker(
                     log_decompressed.clear();
                 }
 
-                logurna_tx
-                    .send(log_rows)
+                db_tx
+                    .send(column_structs::WorkerDataToDB::Log(log_rows))
                     .map_err(|_| channel_closed("Log database queue closed"))?;
             }
 
             buf.0.clear();
             buf.1.clear();
             let _ = free_tx.send(buf);
+            current_worked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         Ok(())
@@ -204,73 +189,69 @@ fn run_worker(
 
 fn run_database_inserter(
     conn: duckdb::Connection,
-    rdv_db_work_rx: crossbeam::channel::Receiver<rdv_module::EntidadeResultadoRDV>,
-    logurna_db_work_rx: crossbeam::channel::Receiver<Vec<column_structs::LogurnaStagingRow>>,
-) -> AppResult<()> {
+    rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
+    current_db_processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> AppResult<duckdb::Connection> {
     let mut entidade_resultado_rdv_stmt =
         conn.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
-    let mut historico_codigos_carga_adr = conn.appender("historicoCodigosCarga")?;
-    let mut eleicoes_adr = conn.appender("eleicoes")?;
-    let mut votos_cargos_adr = conn.appender("votosCargos")?;
-    let mut votos_adr = conn.appender("votos")?;
-    let mut logs_adr = conn.appender("logurna_staging")?;
-    let mut batch = Vec::with_capacity(RDV_BUFFER_SIZE);
+    let mut historico_codigos_carga_adr = conn.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
+    let mut eleicoes_adr = conn.appender_to_db("eleicoes", STAGING_SCHEMA)?;
+    let mut votos_cargos_adr = conn.appender_to_db("votosCargos", STAGING_SCHEMA)?;
+    let mut votos_adr = conn.appender_to_db("votos", STAGING_SCHEMA)?;
+    let mut logs_adr = conn.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
 
-    while let Ok(rdv) = rdv_db_work_rx.recv() {
-        batch.push(rdv);
+    while let Ok(received_worker_data) = rdv_db_work_rx.recv() {
 
-        let log_rows = logurna_db_work_rx
-            .recv()
-            .map_err(|_| channel_closed("Log database queue closed before the matching RDV"))?;
-
-        conn.execute_batch("BEGIN TRANSACTION;")?;
-        for row in log_rows {
-            logs_adr.append_row(params![
-                row.rdv_pleito,
-                row.rdv_fase,
-                row.rdv_identificacao_municipio_zona_municipio,
-                row.rdv_identificacao_municipio_zona_zona,
-                row.rdv_identificacao_secao,
-                row.log_internal_filename,
-                row.log_line_number,
-                row.log_timestamp,
-                row.log_level,
-                row.log_ballot_internal_number,
-                row.log_subsystem,
-                row.log_message,
-                row.log_checksum,
-            ])?;
+        match received_worker_data {
+            column_structs::WorkerDataToDB::RDV(rdv) => {
+                column_structs::insert_rdv_on(
+                    rdv,
+                    &mut entidade_resultado_rdv_stmt,
+                    &mut historico_codigos_carga_adr,
+                    &mut eleicoes_adr,
+                    &mut votos_cargos_adr,
+                    &mut votos_adr,
+                )?;
+            }
+            column_structs::WorkerDataToDB::Log(log_rows) => {
+                for row in log_rows {
+                    logs_adr.append_row(params![
+                        row.rdv_pleito,
+                        row.rdv_fase,
+                        row.rdv_identificacao_municipio_zona_municipio,
+                        row.rdv_identificacao_municipio_zona_zona,
+                        row.rdv_identificacao_secao,
+                        row.log_internal_filename,
+                        row.log_line_number,
+                        row.log_timestamp,
+                        row.log_level,
+                        row.log_ballot_internal_number,
+                        row.log_subsystem,
+                        row.log_message,
+                        row.log_checksum,
+                    ])?;
+                }
+                logs_adr.flush()?;
+            }
         }
-        logs_adr.flush()?;
-        conn.execute_batch("COMMIT")?;
+        
+        current_db_processed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if batch.len() == RDV_BUFFER_SIZE {
-            insert_batch(
-                &conn,
-                &batch,
-                &mut entidade_resultado_rdv_stmt,
-                &mut historico_codigos_carga_adr,
-                &mut eleicoes_adr,
-                &mut votos_cargos_adr,
-                &mut votos_adr,
-            )?;
-            batch.clear();
-        }
     }
 
-    if !batch.is_empty() {
-        insert_batch(
-            &conn,
-            &batch,
-            &mut entidade_resultado_rdv_stmt,
-            &mut historico_codigos_carga_adr,
-            &mut eleicoes_adr,
-            &mut votos_cargos_adr,
-            &mut votos_adr,
-        )?;
-    }
+    // flush and finalize the appenders
+    historico_codigos_carga_adr.flush()?;
+    eleicoes_adr.flush()?;
+    votos_cargos_adr.flush()?;
+    votos_adr.flush()?;
+    logs_adr.flush()?;
+    drop(historico_codigos_carga_adr);
+    drop(eleicoes_adr);
+    drop(votos_cargos_adr);
+    drop(votos_adr);
+    drop(logs_adr);
 
-    Ok(())
+    Ok(conn)
 }
 
 fn expand_zip_patterns(
@@ -299,6 +280,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let zip_archives = expand_zip_patterns(&args.zip_archives)?;
     let zip_archive_count = zip_archives.len();
 
+    let current_zip_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let current_zip_archive_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let current_zip_archive_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let current_zip_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let current_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let current_db_processed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     if args.db_path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -311,19 +299,46 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
     conn.execute("SET preserve_insertion_order = false;", [])?;
 
+    conn.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {STAGING_SCHEMA}; USE {STAGING_SCHEMA};"))?;
+    
     for schema_def_file in &args.schema_def_files {
-        let schema_def = std::fs::read_to_string(schema_def_file)?;
-        conn.execute_batch(&schema_def)?;
+        let schema_input = std::fs::read_to_string(schema_def_file)?;
+        
+        // strip '-- STAGING-SCHEMA-IGNORE-BEGIN' and '-- STAGING-SCHEMA-IGNORE-END' blocks from the schema definition
+
+        let mut schema_def_parsed = String::with_capacity(schema_input.len());
+        let mut cursor = 0;
+
+        while let Some(rel_start) = schema_input[cursor..].find("-- STAGING-SCHEMA-IGNORE-BEGIN") {
+            let rel_end = schema_input[cursor + rel_start..]
+                .find("-- STAGING-SCHEMA-IGNORE-END")
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Found '-- STAGING-SCHEMA-IGNORE-BEGIN' without matching '-- STAGING-SCHEMA-IGNORE-END' in schema file: {}",
+                            schema_def_file.display()
+                        ),
+                    )
+                })?;
+
+            let abs_start = cursor + rel_start;
+            let abs_end = cursor + rel_start + rel_end + "-- STAGING-SCHEMA-IGNORE-END".len();
+
+            schema_def_parsed.push_str(&schema_input[cursor..abs_start]);
+            cursor = abs_end;
+
+        }
+        schema_def_parsed.push_str(&schema_input[cursor..]);
+
+        conn.execute_batch(&schema_def_parsed)?;
     }
 
     let (work_tx, work_rx) = crossbeam::channel::bounded::<ZipBuffer>(ZIP_BUFFER_COUNT);
     let (free_tx, free_rx) = crossbeam::channel::bounded::<ZipBuffer>(ZIP_BUFFER_COUNT);
     let (worker_error_tx, worker_error_rx) = crossbeam::channel::unbounded::<String>();
     let (rdv_db_work_tx, rdv_db_work_rx) =
-        crossbeam::channel::bounded::<rdv_module::EntidadeResultadoRDV>(DATABASE_CHANNEL_CAPACITY);
-    let (logurna_db_work_tx, logurna_db_work_rx) = crossbeam::channel::bounded::<
-        Vec<column_structs::LogurnaStagingRow>,
-    >(DATABASE_CHANNEL_CAPACITY);
+        crossbeam::channel::bounded::<column_structs::WorkerDataToDB>(DATABASE_CHANNEL_CAPACITY);
 
     for _ in 0..ZIP_BUFFER_COUNT {
         free_tx
@@ -338,17 +353,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let worker_rx = work_rx.clone();
         let worker_free_tx = free_tx.clone();
         let worker_db_tx = rdv_db_work_tx.clone();
-        let worker_logurna_tx = logurna_db_work_tx.clone();
         let worker_error_tx = worker_error_tx.clone();
+        let current_worked = current_worked.clone();
         let worker_handle = std::thread::Builder::new()
-            .name(format!("rdv-worker-{worker_id}"))
+            .name(format!("file-worker-{worker_id}"))
             .spawn(move || {
                 run_worker(
                     worker_rx,
                     worker_free_tx,
                     worker_db_tx,
-                    worker_logurna_tx,
                     worker_error_tx,
+                    current_worked
                 )
             })?;
         worker_handles.push(worker_handle);
@@ -358,16 +373,79 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     drop(work_rx);
     drop(free_tx);
     drop(rdv_db_work_tx);
-    drop(logurna_db_work_tx);
     drop(worker_error_tx);
 
+    let current_db_processed_cloned = current_db_processed.clone();
     let db_inserter_handle = std::thread::Builder::new()
         .name("database-inserter".to_owned())
-        .spawn(move || run_database_inserter(conn, rdv_db_work_rx, logurna_db_work_rx))?;
+        .spawn(move || run_database_inserter(conn, rdv_db_work_rx, current_db_processed_cloned))?;
 
+
+    let current_zip_index_cloned = current_zip_index.clone();
+    let current_zip_archive_index_cloned= current_zip_archive_index.clone();
+    let current_zip_archive_len_cloned= current_zip_archive_len.clone();
+    let current_zip_worked_cloned= current_zip_worked.clone();
     let zip_crawler_handle = std::thread::Builder::new()
         .name("zip-crawler".to_owned())
-        .spawn(move || iterate_zip_archives(&zip_archives, &work_tx, &free_rx, &worker_error_rx))?;
+        .spawn(move || iterate_zip_archives(
+            &zip_archives,
+            &work_tx,
+            &free_rx,
+            &worker_error_rx,
+            current_zip_index_cloned,
+            current_zip_archive_index_cloned,
+            current_zip_archive_len_cloned,
+            current_zip_worked_cloned,
+        ))?;
+
+    
+    while !db_inserter_handle.is_finished() {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+
+        let current_zip_index = current_zip_index.load(std::sync::atomic::Ordering::Relaxed);
+        let current_zip_archive_index = current_zip_archive_index.load(std::sync::atomic::Ordering::Relaxed);
+        let current_zip_archive_len = current_zip_archive_len.load(std::sync::atomic::Ordering::Relaxed);
+        let current_zip_worked = current_zip_worked.load(std::sync::atomic::Ordering::Relaxed);
+        let current_worked = current_worked.load(std::sync::atomic::Ordering::Relaxed);
+        let current_db_processed = current_db_processed.load(std::sync::atomic::Ordering::Relaxed);
+
+
+        println!("--- Progress Report ---");
+        println!(
+            "Processing zip file: {}/{}",
+            current_zip_index,
+            zip_archive_count
+        );
+        println!(
+            "Zip reader has processed {}/{} files in the current archive",
+            current_zip_archive_index,
+            current_zip_archive_len
+        );
+        println!(
+            "Zip reader sent {} files for processing to workers",
+            current_zip_worked
+        );
+        println!(
+            "Workers have processed {} files and sent them to the database inserter ({:.2}%)",
+            current_worked,
+            (current_worked as f64 / current_zip_worked as f64) * 100.0
+        );
+        println!(
+            "Database inserter has processed {} files and inserted them into the database ({:.2}%)",
+            current_db_processed,
+            (current_db_processed as f64 / current_zip_worked as f64) * 100.0
+        );
+        println!(
+            "This puts the total progress at roughtly {:.2}% of the total work done.",
+            // estimate assuming uniform distribution of files across zip archives
+            ((current_zip_index - 1) as f64 / zip_archive_count as f64 
+            + current_zip_archive_index as f64 / current_zip_archive_len as f64 / zip_archive_count as f64
+            )* 100.0
+            
+        )
+
+
+    }
 
     let zip_crawler_result = match zip_crawler_handle.join() {
         Ok(result) => result,
@@ -386,11 +464,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err(payload) => Err(Box::new(thread_panic_error("Database inserter", payload)) as _),
     };
 
-    zip_crawler_result?;
+    let conn = db_inserter_result?;
     for worker_result in worker_results {
         worker_result?;
     }
-    db_inserter_result?;
+    zip_crawler_result?;
 
     println!(
         "Finished processing {} zip archives and inserting data into DuckDB database. Operation took {} seconds.",
@@ -398,5 +476,32 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         start.elapsed().as_secs_f64()
     );
 
+    println!("Finalizing database schema... This may take a while.");
+    
+    // get list of every table in the staging schema
+    let table_names = [
+        "entidadeResultadoRDV",
+        "historicoCodigosCarga",
+        "eleicoes",
+        "votosCargos",
+        "votos",
+        "logurna_staging"
+    ];
+    // move everything from staging schema to main schema
+    conn.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {FINAL_SCHEMA}; USE {FINAL_SCHEMA};"))?;
+    // create tables in the main schema based on the sql files
+    for schema_def_file in &args.schema_def_files {
+        let schema_input = std::fs::read_to_string(schema_def_file)?;
+        conn.execute_batch(&schema_input)?;
+    }
+
+    for t in table_names {
+        // move each table from staging schema to main schema
+        conn.execute_batch(& format!("INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM {STAGING_SCHEMA}.{t};"))?;
+    }
+
+    // remove staging schema
+    conn.execute_batch(& format!("DROP SCHEMA {STAGING_SCHEMA} CASCADE;"))?;
+    
     Ok(())
 }

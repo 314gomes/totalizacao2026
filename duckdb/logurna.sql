@@ -31,30 +31,10 @@ CREATE TABLE logurna_staging (
 	log_ballot_internal_number NumeroInternoUrna,
 	log_subsystem VARCHAR,
 	log_message VARCHAR,
-	-- from the file I analyzed, it seems to be 16 hex chars -> 8 bytes
-	-- I am not actually sure what it is because the documentation does not mention it
-	-- maybe the signature of the message?
+	-- 64 bit output from the MAC (Message Authentication Code) signature of the line
 	log_checksum UBIGINT,
-
-    -- impossible to have a primary key because logs may have more than one 
-    -- entry in the same second for the same ballot...
 
     -- line numbers start at 1
     CHECK (log_line_number > 0),
     
-    -- FOREIGN KEY (
-    --     rdv_pleito,
-    --     rdv_fase,
-    --     rdv_identificacao_municipioZona_municipio,
-    --     rdv_identificacao_municipioZona_zona,
-    --     -- rdv_identificacao_local,
-    --     rdv_identificacao_secao,
-    -- ) REFERENCES entidadeResultadoRDV (
-    --     rdv_pleito,
-    --     rdv_fase,
-    --     rdv_identificacao_municipioZona_municipio,
-    --     rdv_identificacao_municipioZona_zona,
-    --     -- rdv_identificacao_local,
-    --     rdv_identificacao_secao,
-    -- )
 );

@@ -143,6 +143,7 @@ CREATE TABLE {{ tbl.name }} (
 {%- for chk_expr in unique_checks %}
     {{ format_check(chk_expr) | trim }}{% if pk or fk or not loop.last %},{% endif %}
 {%- endfor %}
+-- STAGING-SCHEMA-IGNORE-BEGIN
 {%- if pk %}
     PRIMARY KEY (
         {{ pk | join(",\n        ") }}
@@ -155,6 +156,7 @@ CREATE TABLE {{ tbl.name }} (
         {{ fk.columns | map(attribute="name_in_referenced_table") | join(",\n        ") }}
     )
 {%- endif %}
+-- STAGING-SCHEMA-IGNORE-END
 );
 
 {% endfor %}
