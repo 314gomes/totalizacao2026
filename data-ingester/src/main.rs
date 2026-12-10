@@ -208,6 +208,7 @@ fn run_database_inserter(
     conn: duckdb::Connection,
     rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
     current_db_processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    flush_apr_tkn: std::sync::Arc<std::sync::atomic::AtomicBool>
 ) -> AppResult<()> {
 
     // make sure to select the staging schema
@@ -252,11 +253,20 @@ fn run_database_inserter(
                         row.log_checksum,
                     ])?;
                 }
-                logs_adr.flush()?;
             }
         }
         
         current_db_processed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if flush_apr_tkn.load(std::sync::atomic::Ordering::Relaxed) {
+            historico_codigos_carga_adr.flush()?;
+            eleicoes_adr.flush()?;
+            votos_cargos_adr.flush()?;
+            votos_adr.flush()?;
+            logs_adr.flush()?;
+
+            flush_apr_tkn.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
 
     }
 
@@ -309,6 +319,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let current_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_db_processed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     
+    let mut flush_appenders_tokens = std::vec::Vec::with_capacity(args.db_threads);
+    for _ in 0..args.db_threads {
+        flush_appenders_tokens.push(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    }
+
     let mut total_zip_to_look: usize = 0; 
     
     if args.db_path.exists() {
@@ -416,6 +431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let worker_rx = rdv_db_work_rx.clone();
         let current_db_processed = current_db_processed.clone();
         let worker_conn = conn.try_clone()?; // One connection per thread
+        let flush_apr_tkn_cloned = flush_appenders_tokens[i].clone();
 
         let db_inserter_handle = std::thread::Builder::new()
             .name(format!("database-inserter-{i}"))
@@ -423,7 +439,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 run_database_inserter(
                     worker_conn,
                     worker_rx,
-                    current_db_processed
+                    current_db_processed,
+                    flush_apr_tkn_cloned
                 )
             })?;
         db_inserters_handle.push(db_inserter_handle);
@@ -450,6 +467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ))?;
 
     // progress report while any of the database threads are running
+    let mut turn: usize = 0;
     while db_inserters_handle.iter().any(|handle| !handle.is_finished()) {
         std::thread::sleep(std::time::Duration::from_secs(5));
 
@@ -469,7 +487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             zip_archive_count
         );
         println!(
-            "Zip reader has processed {}/{} files in the current archive ({}/{} total files processed across all archives)",
+            "Zip reader has processed {}/{} files in the current archive\n\t({}/{} total files processed across all archives)",
             current_zip_archive_index,
             current_zip_archive_len,
             current_zip_looked,
@@ -485,11 +503,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_worked - current_worked
         );
         println!(
-            "Database inserter has processed {} files and inserted them into the database ({} are missing))",
+            "Database inserters have processed {} files and inserted them into the database ({} are missing))",
             current_db_processed,
             current_zip_worked - current_db_processed
         );
-        let progress =  current_db_processed as f64 / total_zip_to_look as f64;
+        println!(
+            "Appender is being succesfull in the following database inserters:",
+        );
+
+        print!("\t");
+        for (i, flush_apr_tkn) in flush_appenders_tokens.iter().enumerate() {
+            let flush_apr_tkn = flush_apr_tkn.load(std::sync::atomic::Ordering::Relaxed);
+            print!("{}", i);
+            print!("{} ", if flush_apr_tkn { "✗" } else { "✓" });
+        }
+        println!("\n");
+
+        let progress =  current_zip_looked as f64 / total_zip_to_look as f64;
 
         println!(
             "This puts the total progress at roughtly {:.2}% of the total work done.",
@@ -511,6 +541,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             eta.format("%Y-%m-%d %H:%M:%S")
         );
 
+        turn += 1;
+        if turn >= args.db_threads {
+            turn = 0;
+        }
+        flush_appenders_tokens[turn].store(true, std::sync::atomic::Ordering::Relaxed);
+        
     }
     
     // let db_inserter_result = match db_inserter_handle.join() {

@@ -285,7 +285,7 @@ impl rdv_module::EntidadeResultadoRDV {
                     c.municipio_zona.zona.0,
                 ),
             };
-        let (tipoApuracao, motivoApuracao) = match &self.urna.motivo_utilizacao_sa {
+        let (tipo_apuracao_string, motivo_apuracao_string) = match &self.urna.motivo_utilizacao_sa {
             Some(rdv_module::TipoApuracaoSA::apuracaoMistaMR(a)) => (
                 format!("{:?}", a.tipo_apuracao),
                 format!("{:?}", a.motivo_apuracao),
@@ -391,20 +391,20 @@ impl rdv_module::EntidadeResultadoRDV {
                 0
             },
             // relative to apuracaoMistaMR
-            tipoApuracao,
-            motivoApuracao,
+            tipo_apuracao_string,
+            motivo_apuracao_string,
 
             // relative to apuracaoMistaBUAE
-            tipoApuracao,
-            motivoApuracao,
+            tipo_apuracao_string,
+            motivo_apuracao_string,
 
             // relative to apuracaoTotalmenteManual
-            tipoApuracao,
-            motivoApuracao,
+            tipo_apuracao_string,
+            motivo_apuracao_string,
 
             // relative to apuracaoEletronica
-            tipoApuracao,
-            motivoApuracao,
+            tipo_apuracao_string,
+            motivo_apuracao_string,
 
         ])?;
 
