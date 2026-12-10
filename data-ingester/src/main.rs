@@ -13,7 +13,6 @@ use crossbeam;
 use std::io;
 use std::path::PathBuf;
 
-const WORKER_COUNT: usize = 4;
 const ZIP_BUFFER_COUNT: usize = 100;
 const ZIP_BUFFER_SIZE: usize = 25 * 1024;
 const DATABASE_CHANNEL_CAPACITY: usize = 10;
@@ -42,6 +41,13 @@ struct Args {
         required = true
     )]
     zip_archives: Vec<String>,
+
+    /// Number of worker threads to spawn for processing zip files. Defaults to the number of available CPU cores.
+    #[arg(
+        long,
+        default_value_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    )]
+    worker_count: usize,
 }
 
 
@@ -191,7 +197,11 @@ fn run_database_inserter(
     conn: duckdb::Connection,
     rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
     current_db_processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> AppResult<duckdb::Connection> {
+) -> AppResult<()> {
+
+    // make sure to select the staging schema
+    conn.execute_batch(& format!("USE {STAGING_SCHEMA};"))?;
+
     let mut entidade_resultado_rdv_stmt =
         conn.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
     let mut historico_codigos_carga_adr = conn.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
@@ -251,7 +261,7 @@ fn run_database_inserter(
     drop(votos_adr);
     drop(logs_adr);
 
-    Ok(conn)
+    Ok(())
 }
 
 fn expand_zip_patterns(
@@ -295,7 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .into());
     }
 
-    let config = duckdb::Config::default().max_memory("200MB")?.threads(4)?;
+    let config = duckdb::Config::default().max_memory("200MB")?.threads(args.worker_count as i64)?;
     let conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
     conn.execute("SET preserve_insertion_order = false;", [])?;
 
@@ -348,8 +358,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let worker_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    let mut worker_handles = Vec::with_capacity(WORKER_COUNT);
-    for worker_id in 0..WORKER_COUNT {
+    let mut worker_handles = Vec::with_capacity(args.worker_count);
+    for worker_id in 0..args.worker_count {
         let worker_rx = work_rx.clone();
         let worker_free_tx = free_tx.clone();
         let worker_db_tx = rdv_db_work_tx.clone();
@@ -375,10 +385,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     drop(rdv_db_work_tx);
     drop(worker_error_tx);
 
-    let current_db_processed_cloned = current_db_processed.clone();
-    let db_inserter_handle = std::thread::Builder::new()
-        .name("database-inserter".to_owned())
-        .spawn(move || run_database_inserter(conn, rdv_db_work_rx, current_db_processed_cloned))?;
+    let mut db_inserters_handle = Vec::new();
+
+    // let db_inserter_handle = std::thread::Builder::new()
+    //     .name("database-inserter".to_owned())
+    //     .spawn(move || run_database_inserter(conn, rdv_db_work_rx, current_db_processed_cloned))?;
+    for i in 0..args.worker_count {
+        let worker_rx = rdv_db_work_rx.clone();
+        let current_db_processed = current_db_processed.clone();
+        let worker_conn = conn.try_clone()?; // One connection per thread
+
+        let db_inserter_handle = std::thread::Builder::new()
+            .name(format!("database-inserter-{i}"))
+            .spawn(move || {
+                run_database_inserter(
+                    worker_conn,
+                    worker_rx,
+                    current_db_processed
+                )
+            })?;
+        db_inserters_handle.push(db_inserter_handle);
+    }
 
 
     let current_zip_index_cloned = current_zip_index.clone();
@@ -398,8 +425,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_worked_cloned,
         ))?;
 
-    
-    while !db_inserter_handle.is_finished() {
+    // progress report while any of the database threads are running
+    while db_inserters_handle.iter().any(|handle| !handle.is_finished()) {
         std::thread::sleep(std::time::Duration::from_secs(5));
 
         let current_zip_index = current_zip_index.load(std::sync::atomic::Ordering::Relaxed);
@@ -409,7 +436,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let current_worked = current_worked.load(std::sync::atomic::Ordering::Relaxed);
         let current_db_processed = current_db_processed.load(std::sync::atomic::Ordering::Relaxed);
 
-
+        print!("\n\n\n\n");
         println!("--- Progress Report ---");
         println!(
             "Processing zip file: {}/{}",
@@ -426,25 +453,58 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_worked
         );
         println!(
-            "Workers have processed {} files and sent them to the database inserter ({:.2}%)",
+            "Workers have processed {} files and sent them to the database inserter ({} are missing))",
             current_worked,
-            (current_worked as f64 / current_zip_worked as f64) * 100.0
+            current_zip_worked - current_worked
         );
         println!(
-            "Database inserter has processed {} files and inserted them into the database ({:.2}%)",
+            "Database inserter has processed {} files and inserted them into the database ({} are missing))",
             current_db_processed,
-            (current_db_processed as f64 / current_zip_worked as f64) * 100.0
+            current_zip_worked - current_db_processed
         );
+        let progress = if current_zip_index == 0 {
+            0.0
+        } else {
+            (current_zip_index - 1) as f64 / zip_archive_count as f64 
+            + current_zip_archive_index as f64 / current_zip_archive_len as f64 / zip_archive_count as f64
+        };
+
         println!(
             "This puts the total progress at roughtly {:.2}% of the total work done.",
             // estimate assuming uniform distribution of files across zip archives
-            ((current_zip_index - 1) as f64 / zip_archive_count as f64 
-            + current_zip_archive_index as f64 / current_zip_archive_len as f64 / zip_archive_count as f64
-            )* 100.0
-            
-        )
+            progress * 100.0
+        );
 
+        // estimate ETA
+        let elapsed = start.elapsed().as_secs_f64();
+        let remaining = if progress > 0.0 {
+            elapsed / progress * (1.0 - progress)
+        } else {
+            0.0
+        };
+        let remaining = chrono::Duration::seconds(remaining as i64);
+        let eta = chrono::Local::now() + remaining;
+        println!(
+            "ETA: {}.",
+            eta.format("%Y-%m-%d %H:%M:%S")
+        );
 
+    }
+    
+    // let db_inserter_result = match db_inserter_handle.join() {
+    //     Ok(result) => result,
+    //     Err(payload) => Err(Box::new(thread_panic_error("Database inserter", payload)) as _),
+    // };
+    let db_inserter_results: Vec<_> = db_inserters_handle
+        .into_iter()
+        .map(|db_inserter| match db_inserter.join() {
+            Ok(result) => result,
+            Err(payload) => Err(Box::new(thread_panic_error("Database inserter", payload)) as _),
+        })
+        .collect();
+
+    for db_inserter_result in db_inserter_results {
+        db_inserter_result?;
     }
 
     let zip_crawler_result = match zip_crawler_handle.join() {
@@ -459,12 +519,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Err(payload) => Err(Box::new(thread_panic_error("RDV worker", payload)) as _),
         })
         .collect();
-    let db_inserter_result = match db_inserter_handle.join() {
-        Ok(result) => result,
-        Err(payload) => Err(Box::new(thread_panic_error("Database inserter", payload)) as _),
-    };
 
-    let conn = db_inserter_result?;
+
+    // let conn = db_inserter_result?;
     for worker_result in worker_results {
         worker_result?;
     }
