@@ -81,6 +81,7 @@ fn iterate_zip_archives(
     current_zip_archive_index: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     current_zip_archive_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     current_zip_worked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    current_zip_looked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> AppResult<()> {
     for zip_archive in zip_archives {
         current_zip_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -112,6 +113,8 @@ fn iterate_zip_archives(
                     .map_err(|_| channel_closed("RDV worker queue closed"))?;
                 current_zip_worked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+
+            current_zip_looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -301,16 +304,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let current_zip_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_zip_archive_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_zip_archive_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let current_zip_looked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_zip_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_db_processed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
+    
+    let mut total_zip_to_look: usize = 0; 
+    
     if args.db_path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("Database file already exists: {}", args.db_path.display()),
         )
         .into());
+    }
+
+    // count total number of files in all zip archives for progress reporting
+    for zip_archive in &zip_archives {
+        let file: std::fs::File = std::fs::File::open(zip_archive)?;
+        let reader = std::io::BufReader::new(file);
+        let zip = zip::ZipArchive::new(reader)?;
+        total_zip_to_look += zip.len();
     }
 
     let config = duckdb::Config::default().max_memory("200MB")?.threads(args.db_threads as i64)?;
@@ -420,6 +434,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let current_zip_archive_index_cloned= current_zip_archive_index.clone();
     let current_zip_archive_len_cloned= current_zip_archive_len.clone();
     let current_zip_worked_cloned= current_zip_worked.clone();
+    let current_zip_looked_cloned= current_zip_looked.clone();
     let zip_crawler_handle = std::thread::Builder::new()
         .name("zip-crawler".to_owned())
         .spawn(move || iterate_zip_archives(
@@ -431,6 +446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_archive_index_cloned,
             current_zip_archive_len_cloned,
             current_zip_worked_cloned,
+            current_zip_looked_cloned
         ))?;
 
     // progress report while any of the database threads are running
@@ -443,6 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let current_zip_worked = current_zip_worked.load(std::sync::atomic::Ordering::Relaxed);
         let current_worked = current_worked.load(std::sync::atomic::Ordering::Relaxed);
         let current_db_processed = current_db_processed.load(std::sync::atomic::Ordering::Relaxed);
+        let current_zip_looked = current_zip_looked.load(std::sync::atomic::Ordering::Relaxed);
 
         print!("\n\n\n\n");
         println!("--- Progress Report ---");
@@ -452,9 +469,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             zip_archive_count
         );
         println!(
-            "Zip reader has processed {}/{} files in the current archive",
+            "Zip reader has processed {}/{} files in the current archive ({}/{} total files processed across all archives)",
             current_zip_archive_index,
-            current_zip_archive_len
+            current_zip_archive_len,
+            current_zip_looked,
+            total_zip_to_look
         );
         println!(
             "Zip reader sent {} files for processing to workers",
@@ -470,12 +489,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_db_processed,
             current_zip_worked - current_db_processed
         );
-        let progress = if current_zip_index == 0 {
-            0.0
-        } else {
-            (current_zip_index - 1) as f64 / zip_archive_count as f64 
-            + current_zip_archive_index as f64 / current_zip_archive_len as f64 / zip_archive_count as f64
-        };
+        let progress =  current_db_processed as f64 / total_zip_to_look as f64;
 
         println!(
             "This puts the total progress at roughtly {:.2}% of the total work done.",
