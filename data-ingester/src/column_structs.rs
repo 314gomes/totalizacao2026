@@ -92,11 +92,37 @@ VALUES (
 
 		motivoUtilizacaoSA := (
 			CASE ?::BOOLEAN
-				WHEN TRUE THEN ?::TipoApuracaoSA
+				WHEN TRUE THEN
+                    CASE ?::UTINYINT 
+                        WHEN 0 THEN union_value(
+                            apuracaoMistaMR := STRUCT_PACK(
+                                tipoApuracao := ?::VARCHAR,
+                                motivoApuracao := ?::VARCHAR
+                            )
+                        )::TipoApuracaoSA
+                        WHEN 1 THEN union_value(
+                            apuracaoMistaBUAE := STRUCT_PACK(
+                                tipoapuracao := ?::VARCHAR,
+                                motivoApuracao := ?::VARCHAR
+                            )
+                        )::TipoApuracaoSA
+                        WHEN 2 THEN union_value(
+                            apuracaoTotalmenteManual := STRUCT_PACK(
+                                tipoapuracao := ?::VARCHAR,
+                                motivoApuracao := ?::VARCHAR
+                            )
+                        )::TipoApuracaoSA
+                        WHEN 3 THEN union_value(
+                            apuracaoEletronica := STRUCT_PACK(
+                                tipoapuracao := ?::VARCHAR,
+                                motivoApuracao := ?::VARCHAR
+                            )
+                        )::TipoApuracaoSA
+                    END
 				ELSE NULL::TipoApuracaoSA
 			END
 		)
-	),
+	)
 );
 ";
 
@@ -175,6 +201,18 @@ impl rdv_module::CodigoCargoConsulta {
     }
 }
 
+impl rdv_module::TipoApuracaoSA {
+    pub fn context_type_id(&self) -> u8 {
+        match self {
+            Self::apuracaoMistaMR(_) => 0,
+            Self::apuracaoMistaBUAE(_) => 1,
+            Self::apuracaoTotalmenteManual(_) => 2,
+            Self::apuracaoEletronica(_) => 3,
+        }
+    }
+            
+}
+
 impl From<rdv_module::TipoVoto> for &'static str {
     fn from(value: rdv_module::TipoVoto) -> Self {
         // legenda = 1,
@@ -247,7 +285,25 @@ impl rdv_module::EntidadeResultadoRDV {
                     c.municipio_zona.zona.0,
                 ),
             };
-
+        let (tipoApuracao, motivoApuracao) = match &self.urna.motivo_utilizacao_sa {
+            Some(rdv_module::TipoApuracaoSA::apuracaoMistaMR(a)) => (
+                format!("{:?}", a.tipo_apuracao),
+                format!("{:?}", a.motivo_apuracao),
+            ),
+            Some(rdv_module::TipoApuracaoSA::apuracaoMistaBUAE(a)) => (
+                format!("{:?}", a.tipoapuracao),
+                format!("{:?}", a.motivo_apuracao),
+            ),
+            Some(rdv_module::TipoApuracaoSA::apuracaoTotalmenteManual(a)) => (
+                format!("{:?}", a.tipoapuracao),
+                format!("{:?}", a.motivo_apuracao),
+            ),
+            Some(rdv_module::TipoApuracaoSA::apuracaoEletronica(a)) => (
+                format!("{:?}", a.tipoapuracao),
+                format!("{:?}", a.motivo_apuracao),
+            ),
+            None => ("".to_string(), "".to_string()),
+        };
         rdv_stmt.execute(duckdb::params![
             // top level columns
             key.pleito,
@@ -328,8 +384,28 @@ impl rdv_module::EntidadeResultadoRDV {
             // urna motivoUtilizacaoSA
             // is it present?
             self.urna.motivo_utilizacao_sa.is_some(),
-            // pass the value
-            format!("{:?}", self.urna.motivo_utilizacao_sa),
+
+            if let Some(motivo) = &self.urna.motivo_utilizacao_sa {
+                motivo.context_type_id()
+            } else {
+                0
+            },
+            // relative to apuracaoMistaMR
+            tipoApuracao,
+            motivoApuracao,
+
+            // relative to apuracaoMistaBUAE
+            tipoApuracao,
+            motivoApuracao,
+
+            // relative to apuracaoTotalmenteManual
+            tipoApuracao,
+            motivoApuracao,
+
+            // relative to apuracaoEletronica
+            tipoApuracao,
+            motivoApuracao,
+
         ])?;
 
         Ok(())

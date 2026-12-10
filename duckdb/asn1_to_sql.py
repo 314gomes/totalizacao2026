@@ -543,7 +543,7 @@ def asn1_to_sql(asn1_file, sql_file, jinja_template):
 					'eleicoes': {
 						'kind': 'leaf',
 						'checks': [
-							"tipoCedulaSA IS NULL == origemVotosSA IS NULL",
+							"(tipoCedulaSA IS NULL) == (origemVotosSA IS NULL)",
 						]
 					}
 				}
