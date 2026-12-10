@@ -42,12 +42,20 @@ struct Args {
     )]
     zip_archives: Vec<String>,
 
-    /// Number of worker threads to spawn for processing zip files. Defaults to the number of available CPU cores.
+    /// Number of parser threads to spawn for processing zip files. Defaults to the number of available CPU cores.
     #[arg(
         long,
         default_value_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
     )]
-    worker_count: usize,
+    parser_count: usize,
+    
+    /// Number of database threads to spawn for processing zip files. Defaults to the number of available CPU cores.
+    #[arg(
+        long,
+        default_value_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    )]
+    db_threads: usize,
+
 }
 
 
@@ -305,7 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .into());
     }
 
-    let config = duckdb::Config::default().max_memory("200MB")?.threads(args.worker_count as i64)?;
+    let config = duckdb::Config::default().max_memory("200MB")?.threads(args.db_threads as i64)?;
     let conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
     conn.execute("SET preserve_insertion_order = false;", [])?;
 
@@ -358,8 +366,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let worker_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    let mut worker_handles = Vec::with_capacity(args.worker_count);
-    for worker_id in 0..args.worker_count {
+    let mut worker_handles = Vec::with_capacity(args.parser_count);
+    for worker_id in 0..args.parser_count {
         let worker_rx = work_rx.clone();
         let worker_free_tx = free_tx.clone();
         let worker_db_tx = rdv_db_work_tx.clone();
@@ -390,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // let db_inserter_handle = std::thread::Builder::new()
     //     .name("database-inserter".to_owned())
     //     .spawn(move || run_database_inserter(conn, rdv_db_work_rx, current_db_processed_cloned))?;
-    for i in 0..args.worker_count {
+    for i in 0..args.db_threads {
         let worker_rx = rdv_db_work_rx.clone();
         let current_db_processed = current_db_processed.clone();
         let worker_conn = conn.try_clone()?; // One connection per thread
