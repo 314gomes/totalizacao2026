@@ -678,7 +678,15 @@ impl LogurnaStagingRow {
         let my_log_timestamp =
             chrono::NaiveDateTime::parse_from_str(field(0, "timestamp")?, "%d/%m/%Y %H:%M:%S")?;
         let my_log_level = field(1, "level")?;
-        let my_log_ballot_internal_number = field(2, "ballot number")?.parse()?;
+        
+        let my_log_ballot_internal_number = field(2, "ballot number")?
+            .parse()
+            .map_err(|error| {
+                invalid_data(format!(
+                    "Invalid ballot number in log {filename:?} line {log_line_number}: {error}"
+                ))
+            })?;
+        
         let my_log_subsystem = field(3, "subsystem")?;
         let my_log_message = field(4, "message")?;
         // formatted as hexadecimal string
