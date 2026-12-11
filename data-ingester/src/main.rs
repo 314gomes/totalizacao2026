@@ -222,6 +222,8 @@ fn run_database_inserter(
     let mut votos_adr = conn.appender_to_db("votos", STAGING_SCHEMA)?;
     let mut logs_adr = conn.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
 
+    conn.execute_batch(& format!("BEGIN TRANSACTION;"))?;
+
     while let Ok(received_worker_data) = rdv_db_work_rx.recv() {
 
         match received_worker_data {
@@ -264,6 +266,8 @@ fn run_database_inserter(
             votos_cargos_adr.flush()?;
             votos_adr.flush()?;
             logs_adr.flush()?;
+
+            conn.execute_batch(& format!("COMMIT; BEGIN TRANSACTION;"))?;
 
             flush_apr_tkn.store(false, std::sync::atomic::Ordering::Relaxed);
         }
