@@ -59,3 +59,10 @@ if __name__ == "__main__":
 			SELECT COUNT(*) as votes_count_from_logs FROM logurna_staging
 			WHERE logurna_staging.log_message == 'O voto do eleitor foi computado'
 		""").show()
+
+		# count log lines containing NULL fields
+		con.sql("""
+			SELECT COUNT(*) as log_lines_with_null_fields_count
+			FROM logurna_staging
+			WHERE COLUMNS(*) IS NULL;
+		""").show()

@@ -606,12 +606,12 @@ pub struct LogurnaStagingRow {
     pub log_internal_filename: String,
     pub log_line_number: u64,
 
-    pub log_timestamp: chrono::NaiveDateTime,
-    pub log_level: String,
-    pub log_ballot_internal_number: u32,
-    pub log_subsystem: String,
+    pub log_timestamp: Option<chrono::NaiveDateTime>,
+    pub log_level: Option<String>,
+    pub log_ballot_internal_number: Option<u32>,
+    pub log_subsystem: Option<String>,
     pub log_message: String,
-    pub log_checksum: u64,
+    pub log_checksum: Option<u64>,
 }
 // build from filename and log line
 impl LogurnaStagingRow {
@@ -675,39 +675,51 @@ impl LogurnaStagingRow {
             })
         };
 
-        // the previous line may be corrupted and not end with a newline...
-        // see `o03220mg4783001650031-log.jez` inside the zip file
-        // bu_imgbu_logjez_rdv_vscmr_2026_1t_MG.zip
-        // a possible fix is trimming the last 19 characters for the field
-        // to have valid date.
+        let parsed_fields = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let timestamp = field(0, "timestamp")?;
+            let timestamp_trim_pos = timestamp.len().saturating_sub(19);
+            let timestamp = timestamp.get(timestamp_trim_pos..).unwrap_or(timestamp);
+            let timestamp =
+                chrono::NaiveDateTime::parse_from_str(timestamp, "%d/%m/%Y %H:%M:%S")?;
 
-        let timestamp = &field(0, "timestamp")?;
-        let timestamp_trim_pos = timestamp.len().saturating_sub(19);
-        let timestamp = &timestamp[timestamp_trim_pos..];
+            let level = field(1, "level")?;
+            if !matches!(level, "INFO" | "ALERTA" | "EXTERNO" | "ERRO" | "TRACE" | "WHAT") {
+                return Err(invalid_data(format!("Invalid log level: {level:?}")).into());
+            }
 
-        let my_log_timestamp =
-            chrono::NaiveDateTime::parse_from_str(timestamp, "%d/%m/%Y %H:%M:%S").map_err(
-                |error| {
-                    invalid_data(format!(
-                        "Invalid timestamp {timestamp:?} in log entry {internal_filename:?} \
-                         (archive entry {filename:?}, line {log_line_number}): {error}"
-                    ))
-                },
-            )?;
-        let my_log_level = field(1, "level")?;
-        
-        let my_log_ballot_internal_number = field(2, "ballot number")?
-            .parse()
-            .map_err(|error| {
-                invalid_data(format!(
-                    "Invalid ballot number in log {filename:?} line {log_line_number}: {error}"
-                ))
-            })?;
-        
-        let my_log_subsystem = field(3, "subsystem")?;
-        let my_log_message = field(4, "message")?;
-        // formatted as hexadecimal string
-        let my_log_checksum = u64::from_str_radix(field(5, "checksum")?, 16)?;
+            let ballot_number = field(2, "ballot number")?.parse()?;
+            let subsystem = field(3, "subsystem")?;
+            let message = field(4, "message")?;
+            let checksum = u64::from_str_radix(field(5, "checksum")?, 16)?;
+
+            Ok((
+                timestamp,
+                level,
+                ballot_number,
+                subsystem,
+                message,
+                checksum,
+            ))
+        })();
+
+        let (
+            my_log_timestamp,
+            my_log_level,
+            my_log_ballot_internal_number,
+            my_log_subsystem,
+            my_log_message,
+            my_log_checksum,
+        ) = match parsed_fields {
+            Ok((timestamp, level, ballot_number, subsystem, message, checksum)) => (
+                Some(timestamp),
+                Some(level.into()),
+                Some(ballot_number),
+                Some(subsystem.into()),
+                message.into(),
+                Some(checksum),
+            ),
+            Err(_) => (None, None, None, None, line.into(), None),
+        };
 
         Ok(Self {
             rdv_pleito: my_rdv_pleito,
@@ -722,10 +734,10 @@ impl LogurnaStagingRow {
             log_line_number: log_line_number,
 
             log_timestamp: my_log_timestamp,
-            log_level: my_log_level.into(),
+            log_level: my_log_level,
             log_ballot_internal_number: my_log_ballot_internal_number,
-            log_subsystem: my_log_subsystem.into(),
-            log_message: my_log_message.into(),
+            log_subsystem: my_log_subsystem,
+            log_message: my_log_message,
             log_checksum: my_log_checksum,
         })
     }
@@ -743,35 +755,72 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_log_fields() {
-        let result = LogurnaStagingRow::new(
+    fn preserves_malformed_line_when_log_fields_are_missing() {
+        let line = "01/01/2026 00:00:00";
+        let row = LogurnaStagingRow::new(
             "o12345_01234500010001",
             "logd.dat",
             1,
-            "01/01/2026 00:00:00",
+            line,
         );
 
-        assert!(matches!(
-            result,
-            Err(error) if error.to_string().contains("Missing level field")
-        ));
+        let row = row.unwrap();
+        assert_eq!(row.log_timestamp, None);
+        assert_eq!(row.log_level, None);
+        assert_eq!(row.log_ballot_internal_number, None);
+        assert_eq!(row.log_subsystem, None);
+        assert_eq!(row.log_checksum, None);
+        assert_eq!(row.log_message, line);
     }
 
     #[test]
-    fn reports_invalid_timestamp_location() {
-        let result = LogurnaStagingRow::new(
+    fn preserves_malformed_line_when_timestamp_is_invalid() {
+        let line = "not a timestamp\tINFO\t1\tsubsystem\tmessage\t0";
+        let row = LogurnaStagingRow::new(
             "o12345_01234500010001-log.jez",
             "021308890410202616515401MI.jez",
             4693,
-            "not a timestamp\tINFO\t1\tsubsystem\tmessage\t0",
+            line,
         );
 
-        assert!(matches!(
-            result,
-            Err(error)
-                if error.to_string().contains("021308890410202616515401MI.jez")
-                    && error.to_string().contains("o12345_01234500010001-log.jez")
-                    && error.to_string().contains("line 4693")
-        ));
+        let row = row.unwrap();
+        assert_eq!(row.log_timestamp, None);
+        assert_eq!(row.log_level, None);
+        assert_eq!(row.log_ballot_internal_number, None);
+        assert_eq!(row.log_subsystem, None);
+        assert_eq!(row.log_checksum, None);
+        assert_eq!(row.log_message, line);
+    }
+
+    #[test]
+    fn preserves_malformed_line_when_log_level_is_unknown() {
+        let line = "01/01/2026 00:00:00\tUNKNOWN\t1\tsubsystem\tmessage\t0";
+        let row =
+            LogurnaStagingRow::new("o12345_01234500010001", "logd.dat", 1, line).unwrap();
+
+        assert_eq!(row.log_timestamp, None);
+        assert_eq!(row.log_level, None);
+        assert_eq!(row.log_ballot_internal_number, None);
+        assert_eq!(row.log_subsystem, None);
+        assert_eq!(row.log_checksum, None);
+        assert_eq!(row.log_message, line);
+    }
+
+    #[test]
+    fn parses_valid_log_line() {
+        let row = LogurnaStagingRow::new(
+            "o12345_01234500010001",
+            "logd.dat",
+            1,
+            "01/01/2026 00:00:00\tINFO\t42\tsubsystem\tmessage\tff",
+        )
+        .unwrap();
+
+        assert!(row.log_timestamp.is_some());
+        assert_eq!(row.log_level.as_deref(), Some("INFO"));
+        assert_eq!(row.log_ballot_internal_number, Some(42));
+        assert_eq!(row.log_subsystem.as_deref(), Some("subsystem"));
+        assert_eq!(row.log_message, "message");
+        assert_eq!(row.log_checksum, Some(255));
     }
 }
