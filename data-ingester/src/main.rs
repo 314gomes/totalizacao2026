@@ -56,6 +56,12 @@ struct Args {
     )]
     db_threads: usize,
 
+    #[arg(
+        long,
+        default_value_t = "200MB".to_string()
+    )]
+    duckdb_max_memory: String,
+
 }
 
 
@@ -346,7 +352,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         total_zip_to_look += zip.len();
     }
 
-    let config = duckdb::Config::default().max_memory("200MB")?.threads(args.db_threads as i64)?;
+    let config = duckdb::Config::default().max_memory(&args.duckdb_max_memory)?.threads(args.db_threads as i64)?;
     let conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
     conn.execute("SET preserve_insertion_order = false;", [])?;
 
