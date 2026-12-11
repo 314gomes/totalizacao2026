@@ -211,7 +211,7 @@ fn run_worker(
 }
 
 fn run_database_inserter(
-    conn: duckdb::Connection,
+    mut conn: duckdb::Connection,
     rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
     current_db_processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     flush_apr_tkn: std::sync::Arc<std::sync::atomic::AtomicBool>
@@ -220,15 +220,15 @@ fn run_database_inserter(
     // make sure to select the staging schema
     conn.execute_batch(& format!("USE {STAGING_SCHEMA};"))?;
 
-    let mut entidade_resultado_rdv_stmt =
-        conn.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
-    let mut historico_codigos_carga_adr = conn.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
-    let mut eleicoes_adr = conn.appender_to_db("eleicoes", STAGING_SCHEMA)?;
-    let mut votos_cargos_adr = conn.appender_to_db("votosCargos", STAGING_SCHEMA)?;
-    let mut votos_adr = conn.appender_to_db("votos", STAGING_SCHEMA)?;
-    let mut logs_adr = conn.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
+    let mut transaction = conn.transaction()?;
 
-    conn.execute_batch(& format!("BEGIN TRANSACTION;"))?;
+    let mut entidade_resultado_rdv_stmt =
+        transaction.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
+    let mut historico_codigos_carga_adr = transaction.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
+    let mut eleicoes_adr = transaction.appender_to_db("eleicoes", STAGING_SCHEMA)?;
+    let mut votos_cargos_adr = transaction.appender_to_db("votosCargos", STAGING_SCHEMA)?;
+    let mut votos_adr = transaction.appender_to_db("votos", STAGING_SCHEMA)?;
+    let mut logs_adr = transaction.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
 
     while let Ok(received_worker_data) = rdv_db_work_rx.recv() {
 
@@ -266,16 +266,34 @@ fn run_database_inserter(
         
         current_db_processed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if flush_apr_tkn.load(std::sync::atomic::Ordering::Relaxed) {
+        if flush_apr_tkn.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            // flush all appenders
             historico_codigos_carga_adr.flush()?;
             eleicoes_adr.flush()?;
             votos_cargos_adr.flush()?;
             votos_adr.flush()?;
             logs_adr.flush()?;
 
-            conn.execute_batch(& format!("COMMIT; BEGIN TRANSACTION;"))?;
+            // drop all appenders to finalize them
+            drop(historico_codigos_carga_adr);
+            drop(eleicoes_adr);
+            drop(votos_cargos_adr);
+            drop(votos_adr);
+            drop(logs_adr);
+            drop(entidade_resultado_rdv_stmt);
+            
+            transaction.commit()?;
+            transaction = conn.transaction()?;
 
-            flush_apr_tkn.store(false, std::sync::atomic::Ordering::Relaxed);
+            // recreate appenders and statement
+            entidade_resultado_rdv_stmt = transaction.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
+            historico_codigos_carga_adr = transaction.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
+            eleicoes_adr = transaction.appender_to_db("eleicoes", STAGING_SCHEMA)?;
+            votos_cargos_adr = transaction.appender_to_db("votosCargos", STAGING_SCHEMA)?;
+            votos_adr = transaction.appender_to_db("votos", STAGING_SCHEMA)?;
+            logs_adr = transaction.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
+
+            // flush_apr_tkn.store(false, std::sync::atomic::Ordering::Relaxed);
         }
 
     }
@@ -291,6 +309,8 @@ fn run_database_inserter(
     drop(votos_cargos_adr);
     drop(votos_adr);
     drop(logs_adr);
+    
+    transaction.commit()?;
 
     Ok(())
 }
@@ -353,11 +373,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let config = duckdb::Config::default().max_memory(&args.duckdb_max_memory)?.threads(args.db_threads as i64)?;
-    let conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
-    conn.execute("SET preserve_insertion_order = false;", [])?;
+    let mut conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
 
+    conn.execute("SET preserve_insertion_order = false;", [])?;
+    
     conn.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {STAGING_SCHEMA}; USE {STAGING_SCHEMA};"))?;
     
+    let transaction = conn.transaction()?;
     for schema_def_file in &args.schema_def_files {
         let schema_input = std::fs::read_to_string(schema_def_file)?;
         
@@ -388,8 +410,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         schema_def_parsed.push_str(&schema_input[cursor..]);
 
-        conn.execute_batch(&schema_def_parsed)?;
+        transaction.execute_batch(&schema_def_parsed)?;
     }
+
+    transaction.commit()?;
 
     let (work_tx, work_rx) = crossbeam::channel::bounded::<ZipBuffer>(ZIP_BUFFER_COUNT);
     let (free_tx, free_rx) = crossbeam::channel::bounded::<ZipBuffer>(ZIP_BUFFER_COUNT);
@@ -613,20 +637,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "logurna_staging"
     ];
     // move everything from staging schema to main schema
-    conn.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {FINAL_SCHEMA}; USE {FINAL_SCHEMA};"))?;
+    let transaction = conn.transaction()?;
+
+    transaction.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {FINAL_SCHEMA}; USE {FINAL_SCHEMA};"))?;
     // create tables in the main schema based on the sql files
     for schema_def_file in &args.schema_def_files {
         let schema_input = std::fs::read_to_string(schema_def_file)?;
-        conn.execute_batch(&schema_input)?;
+        transaction.execute_batch(&schema_input)?;
     }
 
     for t in table_names {
         // move each table from staging schema to main schema
-        conn.execute_batch(& format!("INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM {STAGING_SCHEMA}.{t};"))?;
+        transaction.execute_batch(& format!("INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM {STAGING_SCHEMA}.{t};"))?;
     }
 
     // remove staging schema
-    conn.execute_batch(& format!("DROP SCHEMA {STAGING_SCHEMA} CASCADE;"))?;
+    transaction.execute_batch(& format!("DROP SCHEMA {STAGING_SCHEMA} CASCADE;"))?;
+
+    transaction.commit()?;
     
     Ok(())
 }
