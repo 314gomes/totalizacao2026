@@ -141,7 +141,13 @@ fn run_worker(
             let mut log_rows = Vec::new();
 
             if buf.0.ends_with("-rdv.dat") {
-                let rdv: rdv_module::EntidadeResultadoRDV= ber::decode(&buf.1)?;
+                let rdv: rdv_module::EntidadeResultadoRDV =
+                    ber::decode(&buf.1).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Failed to decode RDV entry {:?}: {error}", buf.0),
+                        )
+                    })?;
                 db_tx
                     .send(column_structs::WorkerDataToDB::RDV(rdv))
                     .map_err(|_| channel_closed("RDV database queue closed"))?;

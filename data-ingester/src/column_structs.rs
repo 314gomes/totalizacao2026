@@ -675,8 +675,25 @@ impl LogurnaStagingRow {
             })
         };
 
+        // the previous line may be corrupted and not end with a newline...
+        // see `o03220mg4783001650031-log.jez` inside the zip file
+        // bu_imgbu_logjez_rdv_vscmr_2026_1t_MG.zip
+        // a possible fix is trimming the last 19 characters for the field
+        // to have valid date.
+
+        let timestamp = &field(0, "timestamp")?;
+        let timestamp_trim_pos = timestamp.len().saturating_sub(19);
+        let timestamp = &timestamp[timestamp_trim_pos..];
+
         let my_log_timestamp =
-            chrono::NaiveDateTime::parse_from_str(field(0, "timestamp")?, "%d/%m/%Y %H:%M:%S")?;
+            chrono::NaiveDateTime::parse_from_str(timestamp, "%d/%m/%Y %H:%M:%S").map_err(
+                |error| {
+                    invalid_data(format!(
+                        "Invalid timestamp {timestamp:?} in log entry {internal_filename:?} \
+                         (archive entry {filename:?}, line {log_line_number}): {error}"
+                    ))
+                },
+            )?;
         let my_log_level = field(1, "level")?;
         
         let my_log_ballot_internal_number = field(2, "ballot number")?
@@ -737,6 +754,24 @@ mod tests {
         assert!(matches!(
             result,
             Err(error) if error.to_string().contains("Missing level field")
+        ));
+    }
+
+    #[test]
+    fn reports_invalid_timestamp_location() {
+        let result = LogurnaStagingRow::new(
+            "o12345_01234500010001-log.jez",
+            "021308890410202616515401MI.jez",
+            4693,
+            "not a timestamp\tINFO\t1\tsubsystem\tmessage\t0",
+        );
+
+        assert!(matches!(
+            result,
+            Err(error)
+                if error.to_string().contains("021308890410202616515401MI.jez")
+                    && error.to_string().contains("o12345_01234500010001-log.jez")
+                    && error.to_string().contains("line 4693")
         ));
     }
 }
