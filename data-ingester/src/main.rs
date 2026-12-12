@@ -112,6 +112,13 @@ fn iterate_zip_archives(
                         return Err(io::Error::other(format!("RDV worker failed: {error}")).into());
                     }
                 };
+
+                // if buf has surpassed ZIP_BUFFER_SIZE
+                // try to get some RAM back
+                if buf.1.capacity() > ZIP_BUFFER_SIZE {
+                    buf.1.shrink_to(ZIP_BUFFER_SIZE);
+                }
+
                 file.read_to_end(&mut buf.1)?;
                 buf.0 = name;
                 work_tx
@@ -135,10 +142,7 @@ fn run_worker(
     current_worked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> AppResult<()> {
     let result: AppResult<()> = (|| {
-        let mut log_decompressed = Vec::with_capacity(ZIP_BUFFER_SIZE);
-
         while let Ok(mut buf) = rx.recv() {
-            let mut log_rows = Vec::new();
 
             if buf.0.ends_with("-rdv.dat") {
                 let rdv: rdv_module::EntidadeResultadoRDV =
@@ -158,6 +162,9 @@ fn run_worker(
                 for i in 0..root_jez_file_reader.len() {
                     let mut internal_file = root_jez_file_reader.by_index(i)?;
                     let internal_filename = internal_file.name()?.into_owned();
+                    
+                    let mut log_rows = Vec::new();
+                    let mut log_decompressed = Vec::with_capacity(internal_file.size() as usize);
 
                     if internal_filename == "logd.dat" {
                         internal_file.read_to_end(&mut log_decompressed)?;
@@ -193,11 +200,12 @@ fn run_worker(
                         )?);
                     }
                     log_decompressed.clear();
+                    
+                    db_tx
+                        .send(column_structs::WorkerDataToDB::Log(log_rows))
+                        .map_err(|_| channel_closed("Log database queue closed"))?;
                 }
 
-                db_tx
-                    .send(column_structs::WorkerDataToDB::Log(log_rows))
-                    .map_err(|_| channel_closed("Log database queue closed"))?;
             }
 
             buf.0.clear();
@@ -315,6 +323,7 @@ fn run_database_inserter(
     drop(votos_cargos_adr);
     drop(votos_adr);
     drop(logs_adr);
+    drop(entidade_resultado_rdv_stmt);
     
     transaction.commit()?;
 
@@ -520,7 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let current_zip_looked = current_zip_looked.load(std::sync::atomic::Ordering::Relaxed);
 
         print!("\n\n\n\n");
-        println!("--- Progress Report ---");
+        println!("--- Progress Report {} ---", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
         println!(
             "Processing zip file: {}/{}",
             current_zip_index,
@@ -548,7 +557,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_worked - current_db_processed
         );
         println!(
-            "Appender is being succesfull in the following database inserters:",
+            "Since the last update, the following appenders are still trying to flush:",
         );
 
         print!("\t");
