@@ -390,13 +390,15 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = duckdb::Config::default()
     .max_memory(&args.duckdb_max_memory)?
     .threads(args.db_threads as i64)?
-    .with("async_threads", "2")?;
+    .with("async_threads", "2")?
+    .with("logging_storage", "stdout")?;
+
     let mut conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
 
     conn.execute("SET preserve_insertion_order = false;", [])?;
     
     conn.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {STAGING_SCHEMA}; USE {STAGING_SCHEMA};"))?;
-    
+
     let transaction = conn.transaction()?;
     for schema_def_file in &args.schema_def_files {
         let schema_input = std::fs::read_to_string(schema_def_file)?;
