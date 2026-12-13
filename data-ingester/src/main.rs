@@ -86,7 +86,6 @@ fn iterate_zip_archives(
     current_zip_index: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     current_zip_archive_index: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     current_zip_archive_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    current_zip_worked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     current_zip_looked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> AppResult<()> {
     for zip_archive in zip_archives {
@@ -124,7 +123,6 @@ fn iterate_zip_archives(
                 work_tx
                     .send(buf)
                     .map_err(|_| channel_closed("RDV worker queue closed"))?;
-                current_zip_worked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
 
             current_zip_looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -139,7 +137,6 @@ fn run_worker(
     free_tx: crossbeam::channel::Sender<ZipBuffer>,
     db_tx: crossbeam::channel::Sender<column_structs::WorkerDataToDB>,
     worker_error_tx: crossbeam::channel::Sender<String>,
-    current_worked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> AppResult<()> {
     let result: AppResult<()> = (|| {
         while let Ok(mut buf) = rx.recv() {
@@ -211,7 +208,6 @@ fn run_worker(
             buf.0.clear();
             buf.1.clear();
             let _ = free_tx.send(buf);
-            current_worked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         Ok(())
@@ -227,7 +223,6 @@ fn run_worker(
 fn run_database_inserter(
     mut conn: duckdb::Connection,
     rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
-    current_db_processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     flush_apr_tkn: std::sync::Arc<std::sync::atomic::AtomicBool>
 ) -> AppResult<()> {
 
@@ -278,8 +273,6 @@ fn run_database_inserter(
             }
         }
         
-        current_db_processed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         if flush_apr_tkn.swap(false, std::sync::atomic::Ordering::Relaxed) {
             // flush all appenders
             historico_codigos_carga_adr.flush()?;
@@ -360,9 +353,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let current_zip_archive_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_zip_archive_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_zip_looked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let current_zip_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let current_worked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let current_db_processed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     
     let mut flush_appenders_tokens = std::vec::Vec::with_capacity(args.db_threads);
     for _ in 0..args.db_threads {
@@ -390,10 +380,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = duckdb::Config::default()
     .max_memory(&args.duckdb_max_memory)?
     .threads(args.db_threads as i64)?
-    .with("async_threads", "2")?
-    .with("logging_storage", "stdout")?;
+    .with("async_threads", "2")?;
 
     let mut conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
+
+    conn.execute_batch("CALL disable_logging();")?;
+
 
     conn.execute("SET preserve_insertion_order = false;", [])?;
     
@@ -455,7 +447,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let worker_free_tx = free_tx.clone();
         let worker_db_tx = rdv_db_work_tx.clone();
         let worker_error_tx = worker_error_tx.clone();
-        let current_worked = current_worked.clone();
         let worker_handle = std::thread::Builder::new()
             .name(format!("file-worker-{worker_id}"))
             .spawn(move || {
@@ -464,14 +455,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     worker_free_tx,
                     worker_db_tx,
                     worker_error_tx,
-                    current_worked
                 )
             })?;
         worker_handles.push(worker_handle);
         worker_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    drop(work_rx);
     drop(free_tx);
     drop(rdv_db_work_tx);
     drop(worker_error_tx);
@@ -483,7 +472,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     //     .spawn(move || run_database_inserter(conn, rdv_db_work_rx, current_db_processed_cloned))?;
     for i in 0..args.db_threads {
         let worker_rx = rdv_db_work_rx.clone();
-        let current_db_processed = current_db_processed.clone();
         let worker_conn = conn.try_clone()?; // One connection per thread
         let flush_apr_tkn_cloned = flush_appenders_tokens[i].clone();
 
@@ -493,7 +481,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 run_database_inserter(
                     worker_conn,
                     worker_rx,
-                    current_db_processed,
                     flush_apr_tkn_cloned
                 )
             })?;
@@ -504,7 +491,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let current_zip_index_cloned = current_zip_index.clone();
     let current_zip_archive_index_cloned= current_zip_archive_index.clone();
     let current_zip_archive_len_cloned= current_zip_archive_len.clone();
-    let current_zip_worked_cloned= current_zip_worked.clone();
     let current_zip_looked_cloned= current_zip_looked.clone();
     let zip_crawler_handle = std::thread::Builder::new()
         .name("zip-crawler".to_owned())
@@ -516,7 +502,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_index_cloned,
             current_zip_archive_index_cloned,
             current_zip_archive_len_cloned,
-            current_zip_worked_cloned,
             current_zip_looked_cloned
         ))?;
 
@@ -528,9 +513,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let current_zip_index = current_zip_index.load(std::sync::atomic::Ordering::Relaxed);
         let current_zip_archive_index = current_zip_archive_index.load(std::sync::atomic::Ordering::Relaxed);
         let current_zip_archive_len = current_zip_archive_len.load(std::sync::atomic::Ordering::Relaxed);
-        let current_zip_worked = current_zip_worked.load(std::sync::atomic::Ordering::Relaxed);
-        let current_worked = current_worked.load(std::sync::atomic::Ordering::Relaxed);
-        let current_db_processed = current_db_processed.load(std::sync::atomic::Ordering::Relaxed);
         let current_zip_looked = current_zip_looked.load(std::sync::atomic::Ordering::Relaxed);
 
         print!("\n\n\n\n");
@@ -547,39 +529,29 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             current_zip_looked,
             total_zip_to_look
         );
+
+        let progress =  current_zip_looked as f64 / total_zip_to_look as f64;
         println!(
-            "Zip reader sent {} files for processing to workers",
-            current_zip_worked
+            "This puts the total progress at roughtly {:.2}%.",
+            // estimate assuming uniform distribution of files across zip archives
+            progress * 100.0
         );
+
+        println!("Queues:");
+        println!("\tzip -> worker {}", work_rx.len());
+        println!("\tworker -> db {}", rdv_db_work_rx.len());
+        
         println!(
-            "Workers have processed {} files and sent them to the database inserter ({} are missing))",
-            current_worked,
-            current_zip_worked - current_worked
-        );
-        println!(
-            "Database inserters have processed {} files and inserted them into the database ({} are missing))",
-            current_db_processed,
-            current_zip_worked - current_db_processed
-        );
-        println!(
-            "Since the last update, the following appenders are still trying to flush:",
-        );
+            "Appenders::",
+        );    
 
         print!("\t");
         for (i, flush_apr_tkn) in flush_appenders_tokens.iter().enumerate() {
             let flush_apr_tkn = flush_apr_tkn.load(std::sync::atomic::Ordering::Relaxed);
             print!("{}", i);
             print!("{} ", if flush_apr_tkn { "✗" } else { "✓" });
-        }
+        }    
         println!("\n");
-
-        let progress =  current_zip_looked as f64 / total_zip_to_look as f64;
-
-        println!(
-            "This puts the total progress at roughtly {:.2}% of the total work done.",
-            // estimate assuming uniform distribution of files across zip archives
-            progress * 100.0
-        );
 
         // estimate ETA
         let elapsed = start.elapsed().as_secs_f64();
