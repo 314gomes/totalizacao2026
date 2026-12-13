@@ -13,7 +13,7 @@ use crossbeam;
 use std::io;
 use std::path::PathBuf;
 
-const ZIP_BUFFER_COUNT: usize = 100;
+const ZIP_BUFFER_COUNT: usize = 10;
 const ZIP_BUFFER_SIZE: usize = 25 * 1024;
 const DATABASE_CHANNEL_CAPACITY: usize = 10;
 const STAGING_SCHEMA: &str = "staging";
@@ -387,7 +387,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         total_zip_to_look += zip.len();
     }
 
-    let config = duckdb::Config::default().max_memory(&args.duckdb_max_memory)?.threads(args.db_threads as i64)?;
+    let config = duckdb::Config::default()
+    .max_memory(&args.duckdb_max_memory)?
+    .threads(args.db_threads as i64)?
+    .with("async_threads", "2")?;
     let mut conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
 
     conn.execute("SET preserve_insertion_order = false;", [])?;
