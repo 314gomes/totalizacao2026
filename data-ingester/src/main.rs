@@ -318,19 +318,30 @@ fn run_database_inserter(
             drop(votos_adr);
             drop(logs_adr);
             drop(entidade_resultado_rdv_stmt);
-            
-            transaction.commit()?;
-            transaction = conn.transaction()?;
 
-            // recreate appenders and statement
-            entidade_resultado_rdv_stmt = transaction.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
-            historico_codigos_carga_adr = transaction.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
+            // commit so DuckDB releases transaction-local storage
+            transaction.commit()?;
+
+            // checkpoint outside any transaction (auto-commit) to flush WAL to disk
+            // (If using >1 db_thread, serialize CHECKPOINT or only run it on thread 0)
+            let _ = conn.execute_batch("CHECKPOINT;");
+
+            // demand glibc to return freed C++ heap arenas/pages to the OS
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::malloc_trim(0);
+            }
+
+            // next transaction and recreate handles
+            transaction = conn.transaction()?;
+            entidade_resultado_rdv_stmt =
+                transaction.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
+            historico_codigos_carga_adr =
+                transaction.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
             eleicoes_adr = transaction.appender_to_db("eleicoes", STAGING_SCHEMA)?;
             votos_cargos_adr = transaction.appender_to_db("votosCargos", STAGING_SCHEMA)?;
             votos_adr = transaction.appender_to_db("votos", STAGING_SCHEMA)?;
             logs_adr = transaction.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
-
-            // flush_apr_tkn.store(false, std::sync::atomic::Ordering::Relaxed);
         }
 
     }
@@ -540,7 +551,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // progress report while any of the database threads are running
     let mut turn: usize = 0;
     while db_inserters_handle.iter().any(|handle| !handle.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_secs(60));
 
         let current_zip_index = current_zip_index.load(std::sync::atomic::Ordering::Relaxed);
         let current_zip_archive_index = current_zip_archive_index.load(std::sync::atomic::Ordering::Relaxed);

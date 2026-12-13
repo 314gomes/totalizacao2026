@@ -624,6 +624,7 @@ dependencies = [
  "duckdb",
  "encoding_rs",
  "glob",
+ "libc",
  "rasn",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
