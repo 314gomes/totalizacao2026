@@ -280,7 +280,8 @@ fn run_worker(
 fn run_database_inserter(
     mut conn: duckdb::Connection,
     rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
-    flush_apr_tkn: std::sync::Arc<std::sync::atomic::AtomicBool>
+    flush_apr_tkn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    checkpoint_lock: std::sync::Arc<std::sync::Mutex<()>>,
 ) -> AppResult<()> {
 
     // make sure to select the staging schema
@@ -350,13 +351,11 @@ fn run_database_inserter(
             transaction.commit()?;
 
             // checkpoint outside any transaction (auto-commit) to flush WAL to disk
+            let _checkpoint_guard = checkpoint_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = conn.execute_batch("CHECKPOINT;");
-
-            // demand glibc to return freed C++ heap arenas/pages to the OS
-            #[cfg(target_env = "gnu")]
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            drop(_checkpoint_guard);
 
             // next transaction and recreate handles
             transaction = conn.transaction()?;
@@ -446,7 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let config = duckdb::Config::default()
     .max_memory(&args.duckdb_max_memory)?
-    .threads(args.db_threads as i64)?
+    .threads(args.db_threads as i64 + 1)?
     .with("async_threads", "2")?
     .with("allocator_flush_threshold", "16MiB")?
     .with("allocator_bulk_deallocation_flush_threshold", "64MiB")?;
@@ -535,6 +534,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     drop(worker_error_tx);
 
     let mut db_inserters_handle = Vec::new();
+    let checkpoint_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
 
     // let db_inserter_handle = std::thread::Builder::new()
     //     .name("database-inserter".to_owned())
@@ -543,6 +543,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let worker_rx = rdv_db_work_rx.clone();
         let worker_conn = conn.try_clone()?; // One connection per thread
         let flush_apr_tkn_cloned = flush_appenders_tokens[i].clone();
+        let checkpoint_lock_cloned = checkpoint_lock.clone();
 
         let db_inserter_handle = std::thread::Builder::new()
             .name(format!("database-inserter-{i}"))
@@ -550,7 +551,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 run_database_inserter(
                     worker_conn,
                     worker_rx,
-                    flush_apr_tkn_cloned
+                    flush_apr_tkn_cloned,
+                    checkpoint_lock_cloned,
                 )
             })?;
         db_inserters_handle.push(db_inserter_handle);
@@ -575,7 +577,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ))?;
 
     // progress report while any of the database threads are running
-    let mut turn: usize = 0;
     while db_inserters_handle.iter().any(|handle| !handle.is_finished()) {
         std::thread::sleep(std::time::Duration::from_secs(60));
 
@@ -621,7 +622,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             print!("{} ", if flush_apr_tkn { "✗" } else { "✓" });
         }    
         println!("\n");
-
+        
         // estimate ETA
         let elapsed = start.elapsed().as_secs_f64();
         let remaining = if progress > 0.0 {
@@ -636,16 +637,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             eta.format("%Y-%m-%d %H:%M:%S")
         );
 
+        for i in 0..args.db_threads {
+            flush_appenders_tokens[i].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        
         print_duckdb_memory(&conn)?;
-
+        
         #[cfg(not(target_env = "msvc"))]
         print_jemalloc_stats();
-
-        turn += 1;
-        if turn >= args.db_threads {
-            turn = 0;
-        }
-        flush_appenders_tokens[turn].store(true, std::sync::atomic::Ordering::Relaxed);
         
     }
     
