@@ -95,6 +95,33 @@ fn print_jemalloc_stats() {
     }
 }
 
+fn print_duckdb_memory(conn: &duckdb::Connection) -> duckdb::Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT tag, memory_usage_bytes, temporary_storage_bytes \
+         FROM duckdb_memory() \
+         ORDER BY memory_usage_bytes DESC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+
+    println!("DuckDB memory tags:");
+    for row in rows {
+        let (tag, memory_usage_bytes, temporary_storage_bytes) = row?;
+        println!(
+            "\t{tag}: memory={:.1} MiB, temporary_storage={:.1} MiB",
+            memory_usage_bytes as f64 / (1024.0 * 1024.0),
+            temporary_storage_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    Ok(())
+}
+
 fn channel_closed(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, message.to_owned())
 }
@@ -323,7 +350,6 @@ fn run_database_inserter(
             transaction.commit()?;
 
             // checkpoint outside any transaction (auto-commit) to flush WAL to disk
-            // (If using >1 db_thread, serialize CHECKPOINT or only run it on thread 0)
             let _ = conn.execute_batch("CHECKPOINT;");
 
             // demand glibc to return freed C++ heap arenas/pages to the OS
@@ -609,6 +635,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "ETA: {}.",
             eta.format("%Y-%m-%d %H:%M:%S")
         );
+
+        print_duckdb_memory(&conn)?;
 
         #[cfg(not(target_env = "msvc"))]
         print_jemalloc_stats();
