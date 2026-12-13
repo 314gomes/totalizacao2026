@@ -1,3 +1,11 @@
+#[cfg(not(target_env = "msvc"))]
+use tikv_jemallocator::Jemalloc;
+use tikv_jemalloc_ctl;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
+
 use rasn::ber;
 use std::io::Read;
 
@@ -64,6 +72,28 @@ struct Args {
 
 }
 
+#[cfg(not(target_env = "msvc"))]
+fn print_jemalloc_stats() {
+    use tikv_jemalloc_ctl::{epoch, stats};
+
+    if let (Ok(e), Ok(allocated), Ok(active), Ok(resident), Ok(retained)) = (
+        epoch::mib(),
+        stats::allocated::mib(),
+        stats::active::mib(),
+        stats::resident::mib(),
+        stats::retained::mib(),
+    ) {
+        let _ = e.advance();
+        let alloc_b = allocated.read().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let act_b = active.read().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let res_b = resident.read().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let ret_b = retained.read().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+
+        println!(
+            "jemalloc: allocated={alloc_b:.1} MiB, active={act_b:.1} MiB, resident={res_b:.1} MiB, retained={ret_b:.1} MiB"
+        );
+    }
+}
 
 fn channel_closed(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, message.to_owned())
@@ -380,7 +410,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = duckdb::Config::default()
     .max_memory(&args.duckdb_max_memory)?
     .threads(args.db_threads as i64)?
-    .with("async_threads", "2")?;
+    .with("async_threads", "2")?
+    .with("allocator_flush_threshold", "16MiB")?
+    .with("allocator_bulk_deallocation_flush_threshold", "64MiB")?;
 
     let mut conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
 
@@ -566,6 +598,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "ETA: {}.",
             eta.format("%Y-%m-%d %H:%M:%S")
         );
+
+        #[cfg(not(target_env = "msvc"))]
+        print_jemalloc_stats();
 
         turn += 1;
         if turn >= args.db_threads {
