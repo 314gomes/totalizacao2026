@@ -37,7 +37,7 @@ fi
 exec systemd-run \
     --scope \
     --user \
-    --property=MemoryMax=550M \
+    --property=MemoryMax=600M \
     -- \
     env "LD_LIBRARY_PATH=${duckdb_ld_library_path}" \
     "${binary}" "$@"

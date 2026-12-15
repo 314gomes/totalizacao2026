@@ -415,7 +415,8 @@ impl rdv_module::EntidadeResultadoRDV {
         &self,
         key: &RdvParentKey,
         historico_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
+        let mut row_count = 0;
         for historico in &self.rdv.historico_codigos_carga {
             historico_adr.append_row(params![
                 key.secao,
@@ -426,16 +427,17 @@ impl rdv_module::EntidadeResultadoRDV {
                 key.pleito,
                 from_utf8(historico)?,
             ])?;
+            row_count += 1;
         }
 
-        Ok(())
+        Ok(row_count)
     }
 
     fn append_elections_on(
         &self,
         key: &RdvParentKey,
         eleicoes_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
         self.rdv.eleicoes.append_elections_on(key, eleicoes_adr)
     }
 
@@ -443,7 +445,7 @@ impl rdv_module::EntidadeResultadoRDV {
         &self,
         key: &RdvParentKey,
         votos_cargos_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
         self.rdv
             .eleicoes
             .append_vote_cargos_on(key, votos_cargos_adr)
@@ -453,7 +455,7 @@ impl rdv_module::EntidadeResultadoRDV {
         &self,
         key: &RdvParentKey,
         votos_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
         self.rdv.eleicoes.append_votes_on(key, votos_adr)
     }
 }
@@ -492,7 +494,8 @@ impl rdv_module::Eleicoes {
         &self,
         key: &RdvParentKey,
         eleicoes_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
+        let mut row_count = 0;
         self.for_each_election(|id, tipo_cedula, origem_votos, _| {
             let tipo_cedula = tipo_cedula.map(|value| format!("{value:?}"));
             let origem_votos = origem_votos.map(|value| format!("{value:?}"));
@@ -507,15 +510,18 @@ impl rdv_module::Eleicoes {
                 tipo_cedula,
                 origem_votos,
             ])?;
+            row_count += 1;
             Ok(())
-        })
+        })?;
+        Ok(row_count)
     }
 
     fn append_vote_cargos_on(
         &self,
         key: &RdvParentKey,
         votos_cargos_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
+        let mut row_count = 0;
         self.for_each_election(|id, _, _, cargos| {
             for cargo in cargos {
                 votos_cargos_adr.append_row(params![
@@ -530,16 +536,19 @@ impl rdv_module::Eleicoes {
                     cargo.id_cargo.into_u8(),
                     cargo.quantidade_escolhas.0
                 ])?;
+                row_count += 1;
             }
             Ok(())
-        })
+        })?;
+        Ok(row_count)
     }
 
     fn append_votes_on(
         &self,
         key: &RdvParentKey,
         votos_adr: &mut duckdb::Appender<'_>,
-    ) -> duckdb::Result<()> {
+    ) -> duckdb::Result<u64> {
+        let mut row_count = 0;
         self.for_each_election(|id, _, _, cargos| {
             for cargo in cargos {
                 for voto in &cargo.votos {
@@ -569,10 +578,12 @@ impl rdv_module::Eleicoes {
                         <rdv_module::TipoVoto as Into<&'static str>>::into(voto.tipo_voto),
                         digitacao_opt
                     ])?;
+                    row_count += 1;
                 }
             }
             Ok(())
-        })
+        })?;
+        Ok(row_count)
     }
 }
 
@@ -583,16 +594,17 @@ pub fn insert_rdv_on(
     eleicoes_adr: &mut duckdb::Appender<'_>,
     votos_cargos_adr: &mut duckdb::Appender<'_>,
     votos_adr: &mut duckdb::Appender<'_>,
-) -> duckdb::Result<()> {
+) -> duckdb::Result<u64> {
     let parent_key = rdv.parent_key();
+    let mut row_count = 1;
 
     rdv.insert_main_on(&parent_key, rdv_stmt)?;
-    rdv.append_history_on(&parent_key, historico_adr)?;
-    rdv.append_elections_on(&parent_key, eleicoes_adr)?;
-    rdv.append_vote_cargos_on(&parent_key, votos_cargos_adr)?;
-    rdv.append_votes_on(&parent_key, votos_adr)?;
+    row_count += rdv.append_history_on(&parent_key, historico_adr)?;
+    row_count += rdv.append_elections_on(&parent_key, eleicoes_adr)?;
+    row_count += rdv.append_vote_cargos_on(&parent_key, votos_cargos_adr)?;
+    row_count += rdv.append_votes_on(&parent_key, votos_adr)?;
 
-    Ok(())
+    Ok(row_count)
 }
 
 pub struct LogurnaStagingRow {

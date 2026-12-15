@@ -26,6 +26,7 @@ const ZIP_BUFFER_SIZE: usize = 25 * 1024;
 const DATABASE_CHANNEL_CAPACITY: usize = 10;
 const STAGING_SCHEMA: &str = "staging";
 const FINAL_SCHEMA: &str = "main";
+const DEFAULT_COMMIT_ROW_COUNT: u64 = 100_000;
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type ZipBuffer = (String, Vec<u8>);
@@ -69,6 +70,10 @@ struct Args {
         default_value_t = "200MB".to_string()
     )]
     duckdb_max_memory: String,
+
+    /// Commit each database inserter's transaction after at least this many rows are inserted.
+    #[arg(long, default_value_t = DEFAULT_COMMIT_ROW_COUNT)]
+    commit_row_count: u64,
 
     #[arg(
         long
@@ -290,7 +295,7 @@ fn run_worker(
 fn run_database_inserter(
     mut conn: duckdb::Connection,
     rdv_db_work_rx: crossbeam::channel::Receiver<column_structs::WorkerDataToDB>,
-    flush_apr_tkn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    commit_row_count: u64,
     checkpoint_lock: std::sync::Arc<std::sync::Mutex<()>>,
 ) -> AppResult<()> {
 
@@ -306,12 +311,47 @@ fn run_database_inserter(
     let mut votos_cargos_adr = transaction.appender_to_db("votosCargos", STAGING_SCHEMA)?;
     let mut votos_adr = transaction.appender_to_db("votos", STAGING_SCHEMA)?;
     let mut logs_adr = transaction.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
+    let mut rows_since_commit = 0_u64;
+
+    macro_rules! commit_and_restart {
+        () => {{
+            historico_codigos_carga_adr.flush()?;
+            eleicoes_adr.flush()?;
+            votos_cargos_adr.flush()?;
+            votos_adr.flush()?;
+            logs_adr.flush()?;
+
+            drop(historico_codigos_carga_adr);
+            drop(eleicoes_adr);
+            drop(votos_cargos_adr);
+            drop(votos_adr);
+            drop(logs_adr);
+            drop(entidade_resultado_rdv_stmt);
+
+            let commit_guard = checkpoint_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            transaction.commit()?;
+            drop(commit_guard);
+
+            transaction = conn.transaction()?;
+            entidade_resultado_rdv_stmt =
+                transaction.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
+            historico_codigos_carga_adr =
+                transaction.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
+            eleicoes_adr = transaction.appender_to_db("eleicoes", STAGING_SCHEMA)?;
+            votos_cargos_adr = transaction.appender_to_db("votosCargos", STAGING_SCHEMA)?;
+            votos_adr = transaction.appender_to_db("votos", STAGING_SCHEMA)?;
+            logs_adr = transaction.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
+            rows_since_commit = 0;
+        }};
+    }
 
     while let Ok(received_worker_data) = rdv_db_work_rx.recv() {
 
         match received_worker_data {
             column_structs::WorkerDataToDB::RDV(rdv) => {
-                column_structs::insert_rdv_on(
+                rows_since_commit += column_structs::insert_rdv_on(
                     rdv,
                     &mut entidade_resultado_rdv_stmt,
                     &mut historico_codigos_carga_adr,
@@ -319,6 +359,9 @@ fn run_database_inserter(
                     &mut votos_cargos_adr,
                     &mut votos_adr,
                 )?;
+                if rows_since_commit >= commit_row_count {
+                    commit_and_restart!();
+                }
             }
             column_structs::WorkerDataToDB::Log(log_rows) => {
                 for row in log_rows {
@@ -337,49 +380,13 @@ fn run_database_inserter(
                         row.log_message,
                         row.log_checksum,
                     ])?;
+                    rows_since_commit += 1;
+                    if rows_since_commit >= commit_row_count {
+                        commit_and_restart!();
+                    }
                 }
             }
         }
-        
-        if flush_apr_tkn.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            // flush all appenders
-            historico_codigos_carga_adr.flush()?;
-            eleicoes_adr.flush()?;
-            votos_cargos_adr.flush()?;
-            votos_adr.flush()?;
-            logs_adr.flush()?;
-
-            // drop all appenders to finalize them
-            drop(historico_codigos_carga_adr);
-            drop(eleicoes_adr);
-            drop(votos_cargos_adr);
-            drop(votos_adr);
-            drop(logs_adr);
-            drop(entidade_resultado_rdv_stmt);
-
-            // commit so DuckDB releases transaction-local storage
-            //transaction.commit()?;
-
-            // checkpoint outside any transaction (auto-commit) to flush WAL to disk
-            let _checkpoint_guard = checkpoint_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            //let _ = conn.execute_batch("CHECKPOINT;");
-            transaction.commit()?;
-            drop(_checkpoint_guard);
-
-            // next transaction and recreate handles
-            transaction = conn.transaction()?;
-            entidade_resultado_rdv_stmt =
-                transaction.prepare(column_structs::ENTIDADE_RESULTADO_RDV_TEMPLATE)?;
-            historico_codigos_carga_adr =
-                transaction.appender_to_db("historicoCodigosCarga", STAGING_SCHEMA)?;
-            eleicoes_adr = transaction.appender_to_db("eleicoes", STAGING_SCHEMA)?;
-            votos_cargos_adr = transaction.appender_to_db("votosCargos", STAGING_SCHEMA)?;
-            votos_adr = transaction.appender_to_db("votos", STAGING_SCHEMA)?;
-            logs_adr = transaction.appender_to_db("logurna_staging", STAGING_SCHEMA)?;
-        }
-
     }
 
     // flush and finalize the appenders
@@ -423,6 +430,9 @@ fn expand_zip_patterns(
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let start = std::time::Instant::now();
     let args = Args::parse();
+    if args.commit_row_count == 0 {
+        return Err("--commit-row-count must be greater than zero".into());
+    }
     let zip_archives = expand_zip_patterns(&args.zip_archives)?;
     let zip_archive_count = zip_archives.len();
 
@@ -431,11 +441,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let current_zip_archive_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current_zip_looked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     
-    let mut flush_appenders_tokens = std::vec::Vec::with_capacity(args.db_threads);
-    for _ in 0..args.db_threads {
-        flush_appenders_tokens.push(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    }
-
     let mut total_zip_to_look: usize = 0; 
     
     if args.db_path.exists() {
@@ -576,7 +581,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for i in 0..args.db_threads {
         let worker_rx = rdv_db_work_rx.clone();
         let worker_conn = conn.try_clone()?; // One connection per thread
-        let flush_apr_tkn_cloned = flush_appenders_tokens[i].clone();
+        let commit_row_count = args.commit_row_count;
         let checkpoint_lock_cloned = checkpoint_lock.clone();
 
         let db_inserter_handle = std::thread::Builder::new()
@@ -585,7 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 run_database_inserter(
                     worker_conn,
                     worker_rx,
-                    flush_apr_tkn_cloned,
+                    commit_row_count,
                     checkpoint_lock_cloned,
                 )
             })?;
@@ -636,7 +641,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let progress =  current_zip_looked as f64 / total_zip_to_look as f64;
         println!(
-            "This puts the total progress at roughtly {:.2}%.",
+            "This puts the total progress at roughly {:.2}%.",
             // estimate assuming uniform distribution of files across zip archives
             progress * 100.0
         );
@@ -644,18 +649,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("Queues:");
         println!("\tzip -> worker {}", work_rx.len());
         println!("\tworker -> db {}", rdv_db_work_rx.len());
-        
-        println!(
-            "Appenders::",
-        );    
-
-        print!("\t");
-        for (i, flush_apr_tkn) in flush_appenders_tokens.iter().enumerate() {
-            let flush_apr_tkn = flush_apr_tkn.load(std::sync::atomic::Ordering::Relaxed);
-            print!("{}", i);
-            print!("{} ", if flush_apr_tkn { "✗" } else { "✓" });
-        }    
-        println!("\n");
         
         // estimate ETA
         let elapsed = start.elapsed().as_secs_f64();
@@ -671,10 +664,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             eta.format("%Y-%m-%d %H:%M:%S")
         );
 
-        for i in 0..args.db_threads {
-            flush_appenders_tokens[i].store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        
         print_duckdb_memory(&conn)?;
         
         #[cfg(not(target_env = "msvc"))]
