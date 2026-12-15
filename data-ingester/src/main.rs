@@ -70,6 +70,16 @@ struct Args {
     )]
     duckdb_max_memory: String,
 
+    #[arg(
+        long
+    )]
+    tmp_db_path: Option<String>,
+
+    #[arg(
+        long
+    )]
+    max_tmp_size: Option<String>,
+
 }
 
 #[cfg(not(target_env = "msvc"))]
@@ -348,13 +358,14 @@ fn run_database_inserter(
             drop(entidade_resultado_rdv_stmt);
 
             // commit so DuckDB releases transaction-local storage
-            transaction.commit()?;
+            //transaction.commit()?;
 
             // checkpoint outside any transaction (auto-commit) to flush WAL to disk
             let _checkpoint_guard = checkpoint_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = conn.execute_batch("CHECKPOINT;");
+            //let _ = conn.execute_batch("CHECKPOINT;");
+            transaction.commit()?;
             drop(_checkpoint_guard);
 
             // next transaction and recreate handles
@@ -445,15 +456,38 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let config = duckdb::Config::default()
     .max_memory(&args.duckdb_max_memory)?
-    .threads(args.db_threads as i64 + 1)?
-    .with("async_threads", "2")?
+    .threads(args.db_threads as i64)?
+    .with("async_threads", "1")?
     .with("allocator_flush_threshold", "16MiB")?
     .with("allocator_bulk_deallocation_flush_threshold", "64MiB")?;
 
     let mut conn = duckdb::Connection::open_with_flags(&args.db_path, config)?;
 
-    conn.execute_batch("CALL disable_logging();")?;
+    if let Some(tmp_db_path) = &args.tmp_db_path {
+        conn.execute_batch(& format!("SET temp_directory = '{}';", tmp_db_path))?;
+    }
 
+    // print temp_directory
+    let temp_directory: String = conn.query_row(
+        "SELECT current_setting('temp_directory')",
+        [],
+        |row| row.get(0),
+    )?;
+    println!("DuckDB temp_directory: {}", temp_directory);
+
+    if let Some(max_tmp_size) = &args.max_tmp_size {
+        conn.execute_batch(& format!("SET max_temp_directory_size = '{}';", max_tmp_size))?;
+    }
+
+    // print max temp directory size
+    let temp_directory: String = conn.query_row(
+        "SELECT current_setting('max_temp_directory_size')",
+        [],
+        |row| row.get(0),
+    )?;
+    println!("DuckDB temp_directory: {}", temp_directory);
+
+    conn.execute_batch("CALL disable_logging();")?;
 
     conn.execute("SET preserve_insertion_order = false;", [])?;
     
