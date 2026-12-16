@@ -165,17 +165,21 @@ fn iterate_zip_archives(
         let file: std::fs::File = std::fs::File::open(zip_archive)?;
 
         let reader = std::io::BufReader::new(file);
+        let mut zip =
+            zip::unstable::read::ZipIterable::try_new(reader, zip::read::Config::default())?;
+        current_zip_archive_len.store(zip.len(), std::sync::atomic::Ordering::Relaxed);
+        let mut file_reader = std::io::BufReader::new(std::fs::File::open(zip_archive)?);
 
-        let mut zip = zip::ZipArchive::new(reader)?;
-        current_zip_archive_len.store(zip.len() as usize, std::sync::atomic::Ordering::Relaxed);
-
-        for i in 0..zip.len() {
+        for (i, entry) in zip.files()?.enumerate() {
             current_zip_archive_index.store(i, std::sync::atomic::Ordering::Relaxed);
-            
-            let mut file = zip.by_index(i)?;
-            let name = file.name()?.to_string();
 
-            if name.ends_with("-rdv.dat") || name.ends_with("-log.jez") || name.ends_with("-logsa.jez") {
+            let entry = entry?;
+            let name = entry.name()?.into_owned();
+
+            if name.ends_with("-rdv.dat")
+                || name.ends_with("-log.jez")
+                || name.ends_with("-logsa.jez")
+            {
                 let mut buf = crossbeam::select! {
                     recv(free_rx) -> buffer => buffer?,
                     recv(worker_error_rx) -> error => {
@@ -190,6 +194,8 @@ fn iterate_zip_archives(
                     buf.1.shrink_to(ZIP_BUFFER_SIZE);
                 }
 
+                let mut file =
+                    entry.with_reader(&mut file_reader, zip::ZipReadOptions::default())?;
                 file.read_to_end(&mut buf.1)?;
                 buf.0 = name;
                 work_tx
@@ -455,7 +461,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for zip_archive in &zip_archives {
         let file: std::fs::File = std::fs::File::open(zip_archive)?;
         let reader = std::io::BufReader::new(file);
-        let zip = zip::ZipArchive::new(reader)?;
+        let zip =
+            zip::unstable::read::ZipIterable::try_new(reader, zip::read::Config::default())?;
         total_zip_to_look += zip.len();
     }
 
@@ -745,4 +752,46 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     transaction.commit()?;
     
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Write};
+
+    #[test]
+    fn zip_iterable_reads_selected_entries_without_indexing_all_entries() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, contents) in [
+            ("ignored-before.dat", b"before".as_slice()),
+            ("wanted-rdv.dat", b"target contents".as_slice()),
+            ("ignored-after.dat", b"after".as_slice()),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(contents).unwrap();
+        }
+        let archive_bytes = writer.finish().unwrap().into_inner();
+
+        let mut archive = zip::unstable::read::ZipIterable::try_new(
+            Cursor::new(archive_bytes.clone()),
+            zip::read::Config::default(),
+        )
+        .unwrap();
+        assert_eq!(archive.len(), 3);
+
+        let mut content_reader = Cursor::new(archive_bytes);
+        let mut found = Vec::new();
+        for entry in archive.files().unwrap() {
+            let entry = entry.unwrap();
+            if entry.name().unwrap() == "wanted-rdv.dat" {
+                let mut file = entry
+                    .with_reader(&mut content_reader, zip::ZipReadOptions::default())
+                    .unwrap();
+                file.read_to_end(&mut found).unwrap();
+            }
+        }
+
+        assert_eq!(found, b"target contents");
+    }
 }

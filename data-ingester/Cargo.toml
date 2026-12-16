@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-zip = "9.8.2"
+zip = "=9.8.2"
 encoding_rs = "0.8.44"
 duckdb = { version = "1.20001.0", features = ["chrono"] }
 rasn = "0.30.0"
