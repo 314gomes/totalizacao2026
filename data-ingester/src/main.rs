@@ -25,7 +25,6 @@ const ZIP_BUFFER_COUNT: usize = 10;
 const ZIP_BUFFER_SIZE: usize = 25 * 1024;
 const DATABASE_CHANNEL_CAPACITY: usize = 10;
 const STAGING_SCHEMA: &str = "staging";
-const FINAL_SCHEMA: &str = "main";
 const DEFAULT_COMMIT_ROW_COUNT: u64 = 100_000;
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -719,37 +718,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         zip_archive_count,
         start.elapsed().as_secs_f64()
     );
-
-    println!("Finalizing database schema... This may take a while.");
-    
-    // get list of every table in the staging schema
-    let table_names = [
-        "entidadeResultadoRDV",
-        "historicoCodigosCarga",
-        "eleicoes",
-        "votosCargos",
-        "votos",
-        "logurna_staging"
-    ];
-    // move everything from staging schema to main schema
-    let transaction = conn.transaction()?;
-
-    transaction.execute_batch(& format!("CREATE SCHEMA IF NOT EXISTS {FINAL_SCHEMA}; USE {FINAL_SCHEMA};"))?;
-    // create tables in the main schema based on the sql files
-    for schema_def_file in &args.schema_def_files {
-        let schema_input = std::fs::read_to_string(schema_def_file)?;
-        transaction.execute_batch(&schema_input)?;
-    }
-
-    for t in table_names {
-        // move each table from staging schema to main schema
-        transaction.execute_batch(& format!("INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM {STAGING_SCHEMA}.{t};"))?;
-    }
-
-    // remove staging schema
-    transaction.execute_batch(& format!("DROP SCHEMA {STAGING_SCHEMA} CASCADE;"))?;
-
-    transaction.commit()?;
     
     Ok(())
 }
