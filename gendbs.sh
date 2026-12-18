@@ -12,6 +12,6 @@ for t in 1 2; do
     DB_PATH="${DATA_PATH}/database_${SUFIX}.db"
 
     # run with all other params
-    cargo run --manifest-path "$MANIFEST_PATH" -- --db-path "$DB_PATH" --zip-archives "$ZIP_ARCHIVE" "$@"
+    cargo run --manifest-path "$MANIFEST_PATH" -r -- --db-path "$DB_PATH" --zip-archives "$ZIP_ARCHIVE" "$@"
   done
 done
