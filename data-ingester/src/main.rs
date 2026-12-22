@@ -467,7 +467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let config = duckdb::Config::default()
     .max_memory(&args.duckdb_max_memory)?
-    .threads(args.db_threads as i64)?
+    .threads(1)?
     .with("async_threads", "1")?
     .with("allocator_flush_threshold", "16MiB")?
     .with("allocator_bulk_deallocation_flush_threshold", "64MiB")?;
