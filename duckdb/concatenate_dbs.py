@@ -63,7 +63,8 @@ def main() -> None:
 		print(f"Error: output database {output_database} already exists")
 		exit(1)
 
-	out_con = duckdb.connect(str(output_database))
+	# connect with maximum memory
+	out_con = duckdb.connect(str(output_database), read_only=False, config={"memory_limit": "100GB"})
 
 	table_names = [
 			"entidadeResultadoRDV",
@@ -97,6 +98,6 @@ def main() -> None:
 
 		# detach the source db
 		out_con.execute("DETACH DATABASE staging_db;")
-		
+
 if __name__ == "__main__":
 	main()
