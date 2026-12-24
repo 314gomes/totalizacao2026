@@ -64,7 +64,7 @@ def main() -> None:
 		exit(1)
 
 	# connect with maximum memory
-	out_con = duckdb.connect(str(output_database), read_only=False, config={"memory_limit": "100GB"})
+	out_con = duckdb.connect(str(output_database), read_only=False, config={"memory_limit": "100MB"})
 
 	table_names = [
 			"entidadeResultadoRDV",
