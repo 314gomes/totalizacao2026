@@ -95,5 +95,8 @@ def main() -> None:
 		for t in table_names:
 			out_con.execute(f"INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM staging_db.{STAGING_SCHEMA}.{t};")
 
+		# detach the source db
+		out_con.execute("DETACH DATABASE staging_db;")
+		
 if __name__ == "__main__":
 	main()
