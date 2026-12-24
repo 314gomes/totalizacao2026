@@ -9,7 +9,7 @@ import duckdb
 
 def parse_arguments(
 	argv: Optional[Sequence[str]] = None,
-) -> tuple[list[Path], list[Path], Path]:
+) -> tuple[list[Path], list[Path], Path, dict[str, str]]:
 	parser = argparse.ArgumentParser(
 		description="Select DuckDB files to concatenate and an output database path."
 	)
@@ -30,6 +30,22 @@ def parse_arguments(
 		required=True,
 		type=Path,
 		help="path for the output database",
+	)
+	parser.add_argument(
+		"--threads",
+		type=int,
+		help="number of DuckDB threads to use",
+	)
+	parser.add_argument(
+		"--preserve-insertion-order",
+		action=argparse.BooleanOptionalAction,
+		default=False,
+		help="preserve insertion order (use --no-preserve-insertion-order to disable)",
+	)
+	parser.add_argument(
+		"--memory-limit",
+		default="100MB",
+		help="DuckDB memory limit, e.g. 512MB or 4GB (default: 100MB)",
 	)
 	args = parser.parse_args(argv)
 
@@ -52,11 +68,16 @@ def parse_arguments(
 	if not schema_def_files:
 		parser.error("no schema definition files matched the supplied paths or patterns")
 
-	return databases, schema_def_files, args.output
+	config: dict[str, str] = {"memory_limit": args.memory_limit}
+	if args.threads is not None:
+		config["threads"] = str(args.threads)
+	config["preserve_insertion_order"] = str(args.preserve_insertion_order).lower()
+
+	return databases, schema_def_files, args.output, config
 
 
 def main() -> None:
-	databases, schema_def_files, output_database = parse_arguments()
+	databases, schema_def_files, output_database, config = parse_arguments()
 
 	# exit with error if already exists
 	if output_database.exists():
@@ -64,7 +85,7 @@ def main() -> None:
 		exit(1)
 
 	# connect with maximum memory
-	out_con = duckdb.connect(str(output_database), read_only=False, config={"memory_limit": "100MB"})
+	out_con = duckdb.connect(str(output_database), read_only=False, config=config)
 	out_con.execute("SET enable_progress_bar = true;")
 
 	table_names = [
