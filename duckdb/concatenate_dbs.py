@@ -93,7 +93,7 @@ def main() -> None:
 
 		# move each table from staging schema (in the staging db) to main schema
 		for t in table_names:
-			out_con.execute(f"INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM staging_db.{t};")
+			out_con.execute(f"INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM staging_db.{STAGING_SCHEMA}.{t};")
 
 if __name__ == "__main__":
 	main()
