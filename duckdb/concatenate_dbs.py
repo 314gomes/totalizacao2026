@@ -95,6 +95,7 @@ def main() -> None:
 
 		# move each table from staging schema (in the staging db) to main schema
 		for t in table_names:
+			print(f"Copying table {t} from staging_db.{STAGING_SCHEMA} to {FINAL_SCHEMA}")
 			out_con.execute(f"INSERT INTO {FINAL_SCHEMA}.{t} SELECT * FROM staging_db.{STAGING_SCHEMA}.{t};")
 
 		# detach the source db
