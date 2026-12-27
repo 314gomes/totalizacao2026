@@ -161,6 +161,10 @@ def create_schema(asn1_module, asn1_type_name, create_new_table = True, table_na
 			'sqltype': 'ENUM',
 			'values': [value[0] for value in asn1_module['types'][asn1_type_name]['values']]
 		})
+		# special case for origemVotosSA: may be NULL but is used as part of PK
+		# add another option for not applied
+		if asn1_type_name == 'OrigemVotosSA':
+			schema['types'][-1]['values'].append('N/A')
 		return schema
 
 	asn1_type_members = get_members(asn1_module, asn1_type_name)
@@ -382,11 +386,17 @@ def solve_references(schema):
 		if 'primary_key' in t and t['primary_key'] is not None:
 			flattened_pk = []
 			for pk_column_name in t['primary_key']:
-				pk_type = next((col['sqltype'] for col in t['columns'] if col['name'] == pk_column_name), None)
+				pk_column = next((col for col in t['columns'] if col['name'] == pk_column_name), None)
+				pk_type = pk_column['sqltype'] if pk_column is not None else None
 				if pk_type is None:
 					raise ValueError(f"Table {t['name']} has a primary key {pk_column_name} which is not defined in its columns (or is defined as type None).")
 				
-				flattened_pk.extend(flatten_field(schema, pk_column_name, pk_type))
+				flattened_columns = flatten_field(schema, pk_column_name, pk_type)
+				for column in flattened_columns:
+					for attribute in ('nullable', 'default'):
+						if attribute in pk_column:
+							column[attribute] = pk_column[attribute]
+				flattened_pk.extend(flattened_columns)
 
 			# remove the original primary key columns from the table's columns
 			t['columns'] = [col for col in t['columns'] if col['name'] not in t['primary_key']]
@@ -420,14 +430,14 @@ def solve_references(schema):
 			i_have_pk = len(t.get('primary_key', [])) > 0
 
 			# add foreign key fields to the current table
-			for pk_column_name in referenced_table_pk:
-				column_name_in_current_table = referenced_table_name + "_" + pk_column_name
+			for pk_column_name, i in zip(referenced_table_pk, range(len(referenced_table_pk))):
+				column_name_in_current_table = pk_column_name
 				sqltype_in_current_table = next((col['sqltype'] for col in referenced_table['columns'] if col['name'] == pk_column_name), None)
 
 				if sqltype_in_current_table is None:
 					raise ValueError(f"Referenced table {referenced_table_name} does not have a column named {pk_column_name} which is part of its primary key.")
 				
-				t['columns'].insert(0, {
+				t['columns'].insert(i, {
 					'name': column_name_in_current_table,
 					'sqltype': sqltype_in_current_table
 				})
@@ -436,7 +446,7 @@ def solve_references(schema):
 					'name_in_referenced_table': pk_column_name
 				})
 				if i_have_pk:
-					t['primary_key'].insert(0, column_name_in_current_table)
+					t['primary_key'].insert(i, column_name_in_current_table)
 
 def solve_restrictions(schema):
 	restrictions_dict = {}
@@ -534,7 +544,8 @@ def asn1_to_sql(asn1_file, sql_file, jinja_template):
 	# add primary key to other tables
 	for t in schema['tables']:
 		if t['name'] == 'eleicoes':
-			t['primary_key'] = ['idEleicao']
+			t['primary_key'] = ['idEleicao', 'origemVotosSA']
+			next(col for col in t['columns'] if col['name'] == 'origemVotosSA')['default'] = "'N/A'"
 
 			# check if the combination of nulls is valid in the 'eleicoes' table (it was derived from a UNION type)
 			t['restrictions'] = {
@@ -543,7 +554,7 @@ def asn1_to_sql(asn1_file, sql_file, jinja_template):
 					'eleicoes': {
 						'kind': 'leaf',
 						'checks': [
-							"(tipoCedulaSA IS NULL) == (origemVotosSA IS NULL)",
+							"(tipoCedulaSA IS NULL) == (origemVotosSA = 'N/A')",
 						]
 					}
 				}

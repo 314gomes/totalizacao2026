@@ -213,6 +213,12 @@ impl rdv_module::TipoApuracaoSA {
             
 }
 
+fn origem_votos_sql_value(value: Option<&rdv_module::OrigemVotosSA>) -> String {
+    value
+        .map(|value| format!("{value:?}"))
+        .unwrap_or_else(|| "N/A".to_string())
+}
+
 impl From<rdv_module::TipoVoto> for &'static str {
     fn from(value: rdv_module::TipoVoto) -> Self {
         // legenda = 1,
@@ -419,12 +425,11 @@ impl rdv_module::EntidadeResultadoRDV {
         let mut row_count = 0;
         for historico in &self.rdv.historico_codigos_carga {
             historico_adr.append_row(params![
-                key.secao,
-                // key.local,
-                key.zona,
-                key.municipio,
-                key.fase,
                 key.pleito,
+                key.fase,
+                key.municipio,
+                key.zona,
+                key.secao,
                 from_utf8(historico)?,
             ])?;
             row_count += 1;
@@ -498,17 +503,16 @@ impl rdv_module::Eleicoes {
         let mut row_count = 0;
         self.for_each_election(|id, tipo_cedula, origem_votos, _| {
             let tipo_cedula = tipo_cedula.map(|value| format!("{value:?}"));
-            let origem_votos = origem_votos.map(|value| format!("{value:?}"));
+            let origem_votos = origem_votos_sql_value(origem_votos);
             eleicoes_adr.append_row(params![
-                key.secao,
-                // key.local,
-                key.zona,
-                key.municipio,
-                key.fase,
                 key.pleito,
+                key.fase,
+                key.municipio,
+                key.zona,
+                key.secao,
                 id,
-                tipo_cedula,
                 origem_votos,
+                tipo_cedula
             ])?;
             row_count += 1;
             Ok(())
@@ -522,16 +526,17 @@ impl rdv_module::Eleicoes {
         votos_cargos_adr: &mut duckdb::Appender<'_>,
     ) -> duckdb::Result<u64> {
         let mut row_count = 0;
-        self.for_each_election(|id, _, _, cargos| {
+        self.for_each_election(|id, _, origem_votos, cargos| {
+            let origem_votos = origem_votos_sql_value(origem_votos);
             for cargo in cargos {
                 votos_cargos_adr.append_row(params![
-                    id,
                     key.pleito,
                     key.fase,
                     key.municipio,
                     key.zona,
-                    // key.local,
                     key.secao,
+                    id,
+                    origem_votos,
                     cargo.id_cargo.context_type_id(),
                     cargo.id_cargo.into_u8(),
                     cargo.quantidade_escolhas.0
@@ -549,7 +554,8 @@ impl rdv_module::Eleicoes {
         votos_adr: &mut duckdb::Appender<'_>,
     ) -> duckdb::Result<u64> {
         let mut row_count = 0;
-        self.for_each_election(|id, _, _, cargos| {
+        self.for_each_election(|id, _, origem_votos, cargos| {
+            let origem_votos = origem_votos_sql_value(origem_votos);
             for cargo in cargos {
                 for voto in &cargo.votos {
                     let digitacao_opt = voto
@@ -566,15 +572,15 @@ impl rdv_module::Eleicoes {
                         })?;
 
                     votos_adr.append_row(params![
-                        cargo.id_cargo.into_u8(),
-                        cargo.id_cargo.context_type_id(),
-                        key.secao,
-                        // key.local,
-                        key.zona,
-                        key.municipio,
-                        key.fase,
                         key.pleito,
+                        key.fase,
+                        key.municipio,
+                        key.zona,
+                        key.secao,
                         id,
+                        origem_votos,
+                        cargo.id_cargo.context_type_id(),
+                        cargo.id_cargo.into_u8(),
                         <rdv_module::TipoVoto as Into<&'static str>>::into(voto.tipo_voto),
                         digitacao_opt
                     ])?;

@@ -3,6 +3,9 @@ import duckdb
 
 if __name__ == "__main__":
 	with duckdb.connect("database.db", read_only = True) as con:
+		# select "staging" schema
+		con.sql("USE staging;").show()
+
 		con.sql("PRAGMA show_tables;").show()
 
 		# con.sql("SHOW TABLES;").show()
@@ -38,13 +41,13 @@ if __name__ == "__main__":
 		con.sql("""
 		SELECT COUNT(*) as votes_for_president_rdv
 		FROM votos
-		WHERE votosCargos_idCargo_typeEnum = 'cargoConstitucional'
-		AND votosCargos_idCargo_value = 1;
+		WHERE idCargo_typeEnum = 'cargoConstitucional'
+		AND idCargo_value = 1;
 		""").show()
 
 		# count how many were cast for each candidate (digitacao)
 		con.sql("""
-		SELECT digitacao, COUNT(*) FROM votos WHERE votosCargos_idCargo_typeEnum = 'cargoConstitucional' AND votosCargos_idCargo_value = 1 GROUP BY digitacao
+		SELECT digitacao, COUNT(*) FROM votos WHERE idCargo_typeEnum = 'cargoConstitucional' AND idCargo_value = 1 GROUP BY digitacao
 		ORDER BY COUNT(*) DESC;
 		""").show()
 

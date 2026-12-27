@@ -138,7 +138,7 @@ CREATE TYPE {{ t.name }} AS {{ t.sqltype }};
 CREATE TABLE {{ tbl.name }} (
 {%- for col in tbl.columns %}
   {%- set is_not_null = (col.get("nullable", false) == false) or (col.name in pk) %}
-    {{ col.name }} {{ col.sqltype }}{% if is_not_null %} NOT NULL{% endif %}{% if unique_checks or pk or fk or not loop.last %},{% endif %}
+    {{ col.name }} {{ col.sqltype }}{% if col.get("default") is not none %} DEFAULT {{ col.default }}{% endif %}{% if is_not_null %} NOT NULL{% endif %}{% if unique_checks or pk or fk or not loop.last %},{% endif %}
 {%- endfor %}
 {%- for chk_expr in unique_checks %}
     {{ format_check(chk_expr) | trim }}{% if pk or fk or not loop.last %},{% endif %}
