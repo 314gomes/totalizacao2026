@@ -5,7 +5,7 @@ import duckdb
 
 def parse_arguments(
 	argv: list[str] | None = None,
-) -> tuple[Path, str]:
+) -> tuple[Path, str, dict[str, str]]:
 	parser = argparse.ArgumentParser(
 		description="Open a DuckDB database and inspect a schema."
 	)
@@ -18,8 +18,30 @@ def parse_arguments(
 		"schema",
 		help="schema name to select",
 	)
+	parser.add_argument(
+		"--threads",
+		type=int,
+		help="number of DuckDB threads to use",
+	)
+	parser.add_argument(
+		"--preserve-insertion-order",
+		action=argparse.BooleanOptionalAction,
+		default=False,
+		help="preserve insertion order (use --no-preserve-insertion-order to disable)",
+	)
+	parser.add_argument(
+		"--memory-limit",
+		default="100MB",
+		help="DuckDB memory limit, e.g. 512MB or 4GB (default: 100MB)",
+	)
 	args = parser.parse_args(argv)
-	return args.database, args.schema
+
+	config: dict[str, str] = {"memory_limit": args.memory_limit}
+	if args.threads is not None:
+		config["threads"] = str(args.threads)
+	config["preserve_insertion_order"] = str(args.preserve_insertion_order).lower()
+
+	return args.database, args.schema, config
 
 
 def quote_identifier(identifier: str) -> str:
@@ -27,9 +49,9 @@ def quote_identifier(identifier: str) -> str:
 
 
 if __name__ == "__main__":
-	database, schema = parse_arguments()
+	database, schema, config = parse_arguments()
 
-	with duckdb.connect(str(database), read_only=True) as con:
+	with duckdb.connect(str(database), read_only=True, config=config) as con:
 		con.sql(f"USE {quote_identifier(schema)};").show()
 
 		con.sql("PRAGMA show_tables;").show()
