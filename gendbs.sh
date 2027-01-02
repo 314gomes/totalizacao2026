@@ -3,8 +3,8 @@ DATA_PATH=${1:?Usage: $0 DATA_PATH MANIFEST_PATH [cargo-arguments...]}
 MANIFEST_PATH=${2:?Usage: $0 DATA_PATH MANIFEST_PATH [cargo-arguments...]}
 shift 2
 
-for t in 1 2; do
-  for state in SP MG RJ BA PR RS PE CE PA SC MA GO PB ES AM PI RN MT AL DF MS SE RO TO ZZ AC AP RR; do
+for state in SP MG RJ BA PR RS PE CE PA SC MA GO PB ES AM PI RN MT AL DF MS SE RO TO ZZ AC AP RR; do
+  for t in 1 2; do
     SUFIX="${t}t_${state}"
     echo "Processing ${SUFIX}..."
     
