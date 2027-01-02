@@ -219,6 +219,12 @@ fn origem_votos_sql_value(value: Option<&rdv_module::OrigemVotosSA>) -> String {
         .unwrap_or_else(|| "N/A".to_string())
 }
 
+fn tipo_cedula_sql_value(value: Option<&rdv_module::TipoCedulaSA>) -> String {
+    value
+        .map(|value| format!("{value:?}"))
+        .unwrap_or_else(|| "N/A".to_string())
+}
+
 impl From<rdv_module::TipoVoto> for &'static str {
     fn from(value: rdv_module::TipoVoto) -> Self {
         // legenda = 1,
@@ -502,7 +508,7 @@ impl rdv_module::Eleicoes {
     ) -> duckdb::Result<u64> {
         let mut row_count = 0;
         self.for_each_election(|id, tipo_cedula, origem_votos, _| {
-            let tipo_cedula = tipo_cedula.map(|value| format!("{value:?}"));
+            let tipo_cedula = tipo_cedula_sql_value(tipo_cedula);
             let origem_votos = origem_votos_sql_value(origem_votos);
             eleicoes_adr.append_row(params![
                 key.pleito,
@@ -526,7 +532,8 @@ impl rdv_module::Eleicoes {
         votos_cargos_adr: &mut duckdb::Appender<'_>,
     ) -> duckdb::Result<u64> {
         let mut row_count = 0;
-        self.for_each_election(|id, _, origem_votos, cargos| {
+        self.for_each_election(|id, tipo_cedula, origem_votos, cargos| {
+            let tipo_cedula = tipo_cedula_sql_value(tipo_cedula);
             let origem_votos = origem_votos_sql_value(origem_votos);
             for cargo in cargos {
                 votos_cargos_adr.append_row(params![
@@ -537,6 +544,7 @@ impl rdv_module::Eleicoes {
                     key.secao,
                     id,
                     origem_votos,
+                    tipo_cedula,
                     cargo.id_cargo.context_type_id(),
                     cargo.id_cargo.into_u8(),
                     cargo.quantidade_escolhas.0
@@ -554,7 +562,8 @@ impl rdv_module::Eleicoes {
         votos_adr: &mut duckdb::Appender<'_>,
     ) -> duckdb::Result<u64> {
         let mut row_count = 0;
-        self.for_each_election(|id, _, origem_votos, cargos| {
+        self.for_each_election(|id, tipo_cedula, origem_votos, cargos| {
+            let tipo_cedula = tipo_cedula_sql_value(tipo_cedula);
             let origem_votos = origem_votos_sql_value(origem_votos);
             for cargo in cargos {
                 for voto in &cargo.votos {
@@ -579,6 +588,7 @@ impl rdv_module::Eleicoes {
                         key.secao,
                         id,
                         origem_votos,
+                        tipo_cedula,
                         cargo.id_cargo.context_type_id(),
                         cargo.id_cargo.into_u8(),
                         <rdv_module::TipoVoto as Into<&'static str>>::into(voto.tipo_voto),

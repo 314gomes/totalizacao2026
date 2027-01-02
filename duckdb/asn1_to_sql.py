@@ -163,7 +163,7 @@ def create_schema(asn1_module, asn1_type_name, create_new_table = True, table_na
 		})
 		# special case for origemVotosSA: may be NULL but is used as part of PK
 		# add another option for not applied
-		if asn1_type_name == 'OrigemVotosSA':
+		if asn1_type_name in ['OrigemVotosSA', 'TipoCedulaSA']:
 			schema['types'][-1]['values'].append('N/A')
 		return schema
 
@@ -544,8 +544,9 @@ def asn1_to_sql(asn1_file, sql_file, jinja_template):
 	# add primary key to other tables
 	for t in schema['tables']:
 		if t['name'] == 'eleicoes':
-			t['primary_key'] = ['idEleicao', 'origemVotosSA']
+			t['primary_key'] = ['idEleicao', 'origemVotosSA', 'tipoCedulaSA']
 			next(col for col in t['columns'] if col['name'] == 'origemVotosSA')['default'] = "'N/A'"
+			next(col for col in t['columns'] if col['name'] == 'tipoCedulaSA')['default'] = "'N/A'"
 
 			# check if the combination of nulls is valid in the 'eleicoes' table (it was derived from a UNION type)
 			t['restrictions'] = {
@@ -554,7 +555,7 @@ def asn1_to_sql(asn1_file, sql_file, jinja_template):
 					'eleicoes': {
 						'kind': 'leaf',
 						'checks': [
-							"(tipoCedulaSA IS NULL) == (origemVotosSA = 'N/A')",
+							"(tipoCedulaSA = 'N/A') = (origemVotosSA = 'N/A')",
 						]
 					}
 				}
